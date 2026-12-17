@@ -1,0 +1,142 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useEffect, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { AuthLanding } from './components/AuthLanding';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { ShareUnlockPortal } from './components/ShareUnlockPortal';
+import { VaultDashboard } from './components/VaultDashboard';
+import {
+  auth,
+  loadOrCreateVaultProfile,
+  signInWithGoogle,
+  signOutVault,
+} from './firebase';
+import type { VaultProfile } from './types';
+
+function readShareSlugFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const pathMatch = window.location.pathname.match(/^\/s\/([A-Za-z0-9_-]+)\/?$/);
+  if (pathMatch?.[1]) return pathMatch[1];
+  const params = new URLSearchParams(window.location.search);
+  const querySlug = params.get('share');
+  if (querySlug && /^[A-Za-z0-9_-]+$/.test(querySlug)) return querySlug;
+  return null;
+}
+
+function VaultApp() {
+  const [shareSlug, setShareSlug] = useState<string | null>(() =>
+    readShareSlugFromLocation(),
+  );
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [profile, setProfile] = useState<VaultProfile | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setShareSlug(readShareSlugFromLocation());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      if (nextUser) {
+        try {
+          const loadedProfile = await loadOrCreateVaultProfile(nextUser);
+          setProfile(loadedProfile);
+        } catch (err) {
+          setAuthError(
+            err instanceof Error
+              ? err.message
+              : 'Impossible de charger votre profil.',
+          );
+        }
+      } else {
+        setProfile(null);
+      }
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
+
+  const navigateToShare = (slug: string) => {
+    const nextUrl = `/s/${encodeURIComponent(slug)}`;
+    window.history.pushState({}, '', nextUrl);
+    setShareSlug(slug);
+  };
+
+  const exitShareView = () => {
+    window.history.pushState({}, '', '/');
+    setShareSlug(null);
+  };
+
+  const handleSignIn = async () => {
+    setAuthError(null);
+    setSigningIn(true);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Connexion annulée ou refusée.';
+      if (!message.includes('popup-closed-by-user')) {
+        setAuthError('La connexion Google n’a pas pu aboutir. Réessayez.');
+      }
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOutVault();
+    setProfile(null);
+  };
+
+  if (shareSlug) {
+    return <ShareUnlockPortal slug={shareSlug} onExit={exitShareView} />;
+  }
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <div className="text-sm text-slate-600">Initialisation de votre espace...</div>
+      </div>
+    );
+  }
+
+  if (user && profile) {
+    return (
+      <VaultDashboard
+        user={user}
+        profile={profile}
+        onProfileUpdated={setProfile}
+        onSignOut={handleSignOut}
+        onOpenSharePreview={navigateToShare}
+      />
+    );
+  }
+
+  return (
+    <AuthLanding
+      onSignIn={handleSignIn}
+      onOpenShareSlug={navigateToShare}
+      signingIn={signingIn}
+      authError={authError}
+    />
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <VaultApp />
+    </ErrorBoundary>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Voûte — Cloud Personnel & Partage Sécurisé",
+  "description": "Espace cloud personnel privé pour stocker vos fichiers, photos et vidéos, avec liens de partage uniques protégés par code PIN ou mot de passe.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

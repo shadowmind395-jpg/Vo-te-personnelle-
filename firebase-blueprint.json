@@ -1,0 +1,69 @@
+{
+  "entities": {
+    "VaultProfile": {
+      "title": "VaultProfile",
+      "description": "Personal cloud workspace preferences and identity metadata for an authenticated vault owner.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the vault owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "vaultName": {
+          "type": "string",
+          "description": "Custom display title of the user's personal vault.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Owner display name shown on unlocked share pages.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "defaultLockType": {
+          "type": "string",
+          "description": "Default lock mechanism for newly generated share links.",
+          "enum": ["pin", "password"]
+        },
+        "allowDownloads": {
+          "type": "boolean",
+          "description": "Whether file downloads are enabled for the vault and its share links."
+        },
+        "antiCapture": {
+          "type": "boolean",
+          "description": "Whether browser-level anti-capture deterrents are enabled for the vault and its share links."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "vaultName",
+        "displayName",
+        "defaultLockType",
+        "allowDownloads",
+        "antiCapture",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/vaultProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/VaultProfile" },
+      "description": "Per-user personal cloud profile document strictly accessible only by its verified owner."
+    }
+  }
+}

@@ -1,0 +1,1159 @@
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import http from 'http';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import multer from 'multer';
+import { fileURLToPath } from 'url';
+import { initializeApp, getApps, getApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import type { FileCategory, LockType, PreviewKind } from './src/types.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// Load Firebase config to verify Firebase ID tokens (no IAM needed for verifyIdToken)
+const firebaseConfigPath = path.resolve(__dirname, 'firebase-applet-config.json');
+const firebaseConfig = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf-8')) as {
+  projectId: string;
+};
+
+const adminApp = getApps().length
+  ? getApp()
+  : initializeApp({ projectId: firebaseConfig.projectId });
+const adminAuth = getAuth(adminApp);
+
+const SESSION_SECRET =
+  process.env.VAULT_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+const VAULT_ROOT = path.resolve(__dirname, 'vault_data');
+const BLOBS_DIR = path.resolve(VAULT_ROOT, 'blobs');
+const DB_PATH = path.resolve(VAULT_ROOT, 'store.json');
+
+fs.mkdirSync(BLOBS_DIR, { recursive: true });
+
+interface StoredFileRecord {
+  id: string;
+  ownerUid: string;
+  originalName: string;
+  mimeType: string;
+  size: number;
+  category: FileCategory;
+  folder: string;
+  blobName: string;
+  createdAt: string;
+}
+
+interface StoredShareRecord {
+  id: string;
+  slug: string;
+  ownerUid: string;
+  ownerName: string;
+  title: string;
+  fileIds: string[];
+  lockType: LockType;
+  secretSalt: string;
+  secretHash: string;
+  secretVersion: number;
+  isActive: boolean;
+  expiresAt: string | null;
+  accessCount: number;
+  lastAccessAt: string | null;
+  createdAt: string;
+}
+
+interface OwnerSettings {
+  allowDownloads: boolean;
+  antiCapture?: boolean;
+}
+
+interface VaultStore {
+  files: StoredFileRecord[];
+  shares: StoredShareRecord[];
+  ownerSettings: Record<string, OwnerSettings>;
+}
+
+function loadStore(): VaultStore {
+  if (!fs.existsSync(DB_PATH)) {
+    return { files: [], shares: [], ownerSettings: {} };
+  }
+  try {
+    const raw = fs.readFileSync(DB_PATH, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<VaultStore>;
+    return {
+      files: Array.isArray(parsed.files) ? parsed.files : [],
+      shares: Array.isArray(parsed.shares) ? parsed.shares : [],
+      ownerSettings:
+        parsed.ownerSettings && typeof parsed.ownerSettings === 'object'
+          ? parsed.ownerSettings
+          : {},
+    };
+  } catch {
+    return { files: [], shares: [], ownerSettings: {} };
+  }
+}
+
+function isDownloadsAllowed(ownerUid: string): boolean {
+  return store.ownerSettings?.[ownerUid]?.allowDownloads !== false;
+}
+
+function isAntiCaptureEnabled(ownerUid: string): boolean {
+  return store.ownerSettings?.[ownerUid]?.antiCapture !== false;
+}
+
+let store: VaultStore = loadStore();
+let writeChain: Promise<void> = Promise.resolve();
+
+function persistStore(): Promise<void> {
+  const snapshot = JSON.stringify(store, null, 2);
+  writeChain = writeChain.then(async () => {
+    const tmpPath = `${DB_PATH}.${crypto.randomUUID()}.tmp`;
+    await fs.promises.writeFile(tmpPath, snapshot, 'utf-8');
+    await fs.promises.rename(tmpPath, DB_PATH);
+  });
+  return writeChain;
+}
+
+const INLINE_SAFE_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'video/mp4',
+  'video/webm',
+  'video/ogg',
+  'video/quicktime',
+  'audio/mpeg',
+  'audio/ogg',
+  'audio/wav',
+  'audio/webm',
+  'audio/mp4',
+  'application/pdf',
+  'text/plain',
+]);
+
+function getPreviewKind(originalName: string, mimeType: string): PreviewKind {
+  const lowerMime = mimeType.toLowerCase();
+  const ext = path.extname(originalName).toLowerCase();
+
+  if (ext === '.html' || ext === '.htm' || lowerMime === 'text/html') {
+    return 'html';
+  }
+  if (
+    ext === '.cbz' ||
+    ext === '.zip' ||
+    lowerMime === 'application/vnd.comicbook+zip' ||
+    lowerMime === 'application/x-cbz' ||
+    lowerMime === 'application/zip' ||
+    lowerMime === 'application/x-zip-compressed'
+  ) {
+    return 'cbz';
+  }
+  if (lowerMime === 'application/pdf' || ext === '.pdf') {
+    return 'pdf';
+  }
+  if (
+    lowerMime === 'image/jpeg' ||
+    lowerMime === 'image/png' ||
+    lowerMime === 'image/webp' ||
+    lowerMime === 'image/gif' ||
+    lowerMime === 'image/avif'
+  ) {
+    return 'image';
+  }
+  if (
+    lowerMime === 'video/mp4' ||
+    lowerMime === 'video/webm' ||
+    lowerMime === 'video/ogg' ||
+    lowerMime === 'video/quicktime'
+  ) {
+    return 'video';
+  }
+  if (
+    lowerMime === 'audio/mpeg' ||
+    lowerMime === 'audio/ogg' ||
+    lowerMime === 'audio/wav' ||
+    lowerMime === 'audio/webm' ||
+    lowerMime === 'audio/mp4'
+  ) {
+    return 'audio';
+  }
+  if (lowerMime === 'text/plain' || ext === '.txt' || ext === '.md') {
+    return 'text';
+  }
+  return 'none';
+}
+
+function canPreviewInline(mimeType: string, originalName = ''): boolean {
+  if (INLINE_SAFE_MIME_TYPES.has(mimeType.toLowerCase())) return true;
+  const kind = getPreviewKind(originalName, mimeType);
+  return kind === 'html' || kind === 'cbz';
+}
+
+function categorizeFile(originalName: string, mimeType: string): FileCategory {
+  const kind = getPreviewKind(originalName, mimeType);
+  if (kind === 'html' || kind === 'cbz') return 'webtoon';
+  const lower = mimeType.toLowerCase();
+  if (lower.startsWith('image/')) return 'photo';
+  if (lower.startsWith('video/')) return 'video';
+  if (lower.startsWith('audio/')) return 'audio';
+  if (
+    lower === 'application/pdf' ||
+    lower.startsWith('text/') ||
+    lower.includes('document') ||
+    lower.includes('spreadsheet') ||
+    lower.includes('presentation') ||
+    lower === 'application/msword' ||
+    lower === 'application/rtf'
+  ) {
+    return 'document';
+  }
+  return 'other';
+}
+
+function decodeUploadedFilename(rawName: string): string {
+  try {
+    const decoded = Buffer.from(rawName, 'latin1').toString('utf8');
+    if (
+      !decoded.includes('\uFFFD') &&
+      Buffer.from(decoded, 'utf8').toString('latin1') === rawName
+    ) {
+      return decoded;
+    }
+  } catch {
+    // Fall back to rawName
+  }
+  return rawName;
+}
+
+function sanitizeFileName(name: string): string {
+  const base = path.basename(name).replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, '_').trim();
+  return (base || 'fichier').slice(0, 160);
+}
+
+function sanitizeFolderName(folder: unknown): string {
+  if (typeof folder !== 'string') return 'Général';
+  const cleaned = folder.replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, '').trim().slice(0, 60);
+  return cleaned || 'Général';
+}
+
+function resolveBlobPath(blobName: string): string {
+  if (!/^[a-f0-9-]+$/i.test(blobName)) {
+    throw new Error('Invalid blob reference');
+  }
+  const resolved = path.resolve(BLOBS_DIR, blobName);
+  if (!resolved.startsWith(BLOBS_DIR + path.sep)) {
+    throw new Error('Path traversal blocked');
+  }
+  return resolved;
+}
+
+function hashSecret(secret: string): { salt: string; hash: string } {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(secret, salt, 64).toString('hex');
+  return { salt, hash: derived };
+}
+
+function verifySecret(secret: string, salt: string, expectedHash: string): boolean {
+  const derived = crypto.scryptSync(secret, salt, 64);
+  const expected = Buffer.from(expectedHash, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+interface SignedTokenPayload {
+  kind: 'share_session' | 'share_media' | 'owner_stream';
+  slug?: string;
+  shareId?: string;
+  secretVersion?: number;
+  fileId?: string;
+  uid?: string;
+  exp: number;
+}
+
+function signToken(payload: SignedTokenPayload): string {
+  const body = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+
+function verifyToken(token: string): SignedTokenPayload | null {
+  if (typeof token !== 'string' || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  if (!body || !sig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(body)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig, 'utf-8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf-8');
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf-8')) as SignedTokenPayload;
+    if (!parsed || typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// In-memory brute-force protection per IP + share slug
+interface AttemptTracker {
+  count: number;
+  resetAt: number;
+}
+const failedVerifyAttempts = new Map<string, AttemptTracker>();
+const MAX_VERIFY_ATTEMPTS = 5;
+const VERIFY_WINDOW_MS = 5 * 60 * 1000;
+
+function getClientKey(req: Request, slug: string): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  const ip =
+    (typeof forwarded === 'string' ? forwarded.split(',')[0]?.trim() : undefined) ||
+    req.socket.remoteAddress ||
+    'unknown';
+  return `${ip}:${slug}`;
+}
+
+interface AuthenticatedRequest extends Request {
+  authUid?: string;
+  authName?: string;
+}
+
+async function requireFirebaseAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentification requise.' });
+    return;
+  }
+  const idToken = header.slice('Bearer '.length).trim();
+  if (!idToken) {
+    res.status(401).json({ error: 'Jeton manquant.' });
+    return;
+  }
+  try {
+    const decoded = await adminAuth.verifyIdToken(idToken);
+    req.authUid = decoded.uid;
+    req.authName =
+      (typeof decoded.name === 'string' && decoded.name.trim()) ||
+      (typeof decoded.email === 'string' ? decoded.email.split('@')[0] : 'Propriétaire');
+    next();
+  } catch {
+    res.status(401).json({ error: 'Session expirée ou invalide. Veuillez vous reconnecter.' });
+  }
+}
+
+function sendFileStream(
+  req: Request,
+  res: Response,
+  file: StoredFileRecord,
+  forceDownload: boolean,
+  inlineTextMode = false,
+): void {
+  let blobPath: string;
+  try {
+    blobPath = resolveBlobPath(file.blobName);
+  } catch {
+    res.status(404).json({ error: 'Fichier introuvable.' });
+    return;
+  }
+
+  if (!fs.existsSync(blobPath)) {
+    res.status(404).json({ error: 'Contenu introuvable sur le disque.' });
+    return;
+  }
+
+  const stat = fs.statSync(blobPath);
+  const total = stat.size;
+  const previewKind = getPreviewKind(file.originalName, file.mimeType);
+  const safeInline =
+    !forceDownload && INLINE_SAFE_MIME_TYPES.has(file.mimeType.toLowerCase());
+
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Accept-Ranges', 'bytes');
+
+  const encodedName = encodeURIComponent(file.originalName);
+  if (inlineTextMode && (previewKind === 'html' || previewKind === 'text')) {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
+  } else if (!forceDownload && previewKind === 'cbz') {
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
+  } else if (safeInline) {
+    res.setHeader('Content-Type', file.mimeType);
+    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
+  } else {
+    res.setHeader(
+      'Content-Type',
+      forceDownload ? 'application/octet-stream' : file.mimeType || 'application/octet-stream',
+    );
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}`);
+  }
+
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && total > 0) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (!match) {
+      res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+      return;
+    }
+    const start = match[1] ? Number(match[1]) : 0;
+    const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+    if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+      res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+      return;
+    }
+    const chunkSize = end - start + 1;
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+    res.setHeader('Content-Length', String(chunkSize));
+    fs.createReadStream(blobPath, { start, end }).pipe(res);
+    return;
+  }
+
+  res.setHeader('Content-Length', String(total));
+  fs.createReadStream(blobPath).pipe(res);
+}
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, BLOBS_DIR),
+    filename: (_req, _file, cb) => cb(null, crypto.randomUUID()),
+  }),
+  limits: {
+    fileSize: 250 * 1024 * 1024, // 250 MB max per file
+    files: 20,
+  },
+});
+
+function validateSecretInput(lockType: LockType, secret: unknown): string | null {
+  if (typeof secret !== 'string') return 'Code secret invalide.';
+  const trimmed = secret.trim();
+  if (lockType === 'pin') {
+    if (!/^\d{4,8}$/.test(trimmed)) {
+      return 'Le code PIN doit contenir entre 4 et 8 chiffres.';
+    }
+    return null;
+  }
+  if (trimmed.length < 4 || trimmed.length > 64) {
+    return 'Le mot de passe doit contenir entre 4 et 64 caractères.';
+  }
+  return null;
+}
+
+async function startServer() {
+  const app = express();
+  const httpServer = http.createServer(app);
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '1mb' }));
+
+  // Health check
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // OWNER VAULT ROUTES (Protected by Firebase ID Token)
+  // =========================================================================
+
+  app.get('/api/vault/settings', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    res.json({
+      allowDownloads: isDownloadsAllowed(uid),
+      antiCapture: isAntiCaptureEnabled(uid),
+    });
+  });
+
+  app.patch('/api/vault/settings', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    const hasAllowDownloads = req.body?.allowDownloads !== undefined;
+    const hasAntiCapture = req.body?.antiCapture !== undefined;
+    if (!hasAllowDownloads && !hasAntiCapture) {
+      res.status(400).json({ error: 'Aucun paramètre fourni.' });
+      return;
+    }
+    if (hasAllowDownloads && typeof req.body.allowDownloads !== 'boolean') {
+      res.status(400).json({ error: 'Paramètre allowDownloads invalide.' });
+      return;
+    }
+    if (hasAntiCapture && typeof req.body.antiCapture !== 'boolean') {
+      res.status(400).json({ error: 'Paramètre antiCapture invalide.' });
+      return;
+    }
+
+    const nextAllowDownloads = hasAllowDownloads
+      ? (req.body.allowDownloads as boolean)
+      : isDownloadsAllowed(uid);
+    const nextAntiCapture = hasAntiCapture
+      ? (req.body.antiCapture as boolean)
+      : isAntiCaptureEnabled(uid);
+
+    store.ownerSettings[uid] = {
+      allowDownloads: nextAllowDownloads,
+      antiCapture: nextAntiCapture,
+    };
+    await persistStore();
+    res.json({
+      allowDownloads: nextAllowDownloads,
+      antiCapture: nextAntiCapture,
+    });
+  });
+
+  app.get('/api/vault/files', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    const now = Date.now();
+    const ownerFiles = store.files
+      .filter((f) => f.ownerUid === uid)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((f) => ({
+        id: f.id,
+        ownerUid: f.ownerUid,
+        originalName: f.originalName,
+        mimeType: f.mimeType,
+        size: f.size,
+        category: categorizeFile(f.originalName, f.mimeType),
+        folder: f.folder,
+        createdAt: f.createdAt,
+        canPreviewInline: canPreviewInline(f.mimeType, f.originalName),
+        previewKind: getPreviewKind(f.originalName, f.mimeType),
+        streamToken: signToken({
+          kind: 'owner_stream',
+          uid,
+          fileId: f.id,
+          exp: now + 60 * 60 * 1000,
+        }),
+      }));
+
+    res.json({
+      files: ownerFiles,
+      allowDownloads: isDownloadsAllowed(uid),
+      antiCapture: isAntiCaptureEnabled(uid),
+    });
+  });
+
+  app.post(
+    '/api/vault/files',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      upload.array('files', 20)(req, res, (err) => {
+        if (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : 'Erreur lors du transfert.' });
+          return;
+        }
+        next();
+      });
+    },
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid!;
+      const uploaded = (req.files as Express.Multer.File[]) || [];
+      if (uploaded.length === 0) {
+        res.status(400).json({ error: 'Aucun fichier sélectionné.' });
+        return;
+      }
+
+      const folder = sanitizeFolderName(req.body?.folder);
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const created: StoredFileRecord[] = [];
+
+      for (const item of uploaded) {
+        const originalName = sanitizeFileName(decodeUploadedFilename(item.originalname));
+        const mimeType = item.mimetype || 'application/octet-stream';
+        const record: StoredFileRecord = {
+          id: crypto.randomUUID(),
+          ownerUid: uid,
+          originalName,
+          mimeType,
+          size: item.size,
+          category: categorizeFile(originalName, mimeType),
+          folder,
+          blobName: path.basename(item.filename),
+          createdAt: nowIso,
+        };
+        store.files.push(record);
+        created.push(record);
+      }
+
+      await persistStore();
+
+      res.status(201).json({
+        files: created.map((f) => ({
+          id: f.id,
+          ownerUid: f.ownerUid,
+          originalName: f.originalName,
+          mimeType: f.mimeType,
+          size: f.size,
+          category: categorizeFile(f.originalName, f.mimeType),
+          folder: f.folder,
+          createdAt: f.createdAt,
+          canPreviewInline: canPreviewInline(f.mimeType, f.originalName),
+          previewKind: getPreviewKind(f.originalName, f.mimeType),
+          streamToken: signToken({
+            kind: 'owner_stream',
+            uid,
+            fileId: f.id,
+            exp: nowMs + 60 * 60 * 1000,
+          }),
+        })),
+      });
+    },
+  );
+
+  app.patch('/api/vault/files/:fileId', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    const file = store.files.find((f) => f.id === req.params.fileId && f.ownerUid === uid);
+    if (!file) {
+      res.status(404).json({ error: 'Fichier introuvable.' });
+      return;
+    }
+
+    if (typeof req.body?.originalName === 'string' && req.body.originalName.trim()) {
+      file.originalName = sanitizeFileName(req.body.originalName);
+    }
+    if (typeof req.body?.folder === 'string') {
+      file.folder = sanitizeFolderName(req.body.folder);
+    }
+
+    await persistStore();
+    res.json({
+      file: {
+        id: file.id,
+        ownerUid: file.ownerUid,
+        originalName: file.originalName,
+        mimeType: file.mimeType,
+        size: file.size,
+        category: categorizeFile(file.originalName, file.mimeType),
+        folder: file.folder,
+        createdAt: file.createdAt,
+        canPreviewInline: canPreviewInline(file.mimeType, file.originalName),
+        previewKind: getPreviewKind(file.originalName, file.mimeType),
+      },
+    });
+  });
+
+  app.delete('/api/vault/files/:fileId', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    const index = store.files.findIndex((f) => f.id === req.params.fileId && f.ownerUid === uid);
+    if (index === -1) {
+      res.status(404).json({ error: 'Fichier introuvable.' });
+      return;
+    }
+
+    const [removed] = store.files.splice(index, 1);
+    for (const share of store.shares) {
+      if (share.ownerUid === uid) {
+        share.fileIds = share.fileIds.filter((id) => id !== removed.id);
+      }
+    }
+
+    await persistStore();
+
+    try {
+      const blobPath = resolveBlobPath(removed.blobName);
+      if (fs.existsSync(blobPath)) {
+        await fs.promises.unlink(blobPath);
+      }
+    } catch {
+      // Ignore cleanup error if already missing
+    }
+
+    res.json({ deleted: true });
+  });
+
+  app.get('/api/vault/files/:fileId/content', async (req: Request, res: Response) => {
+    const fileId = req.params.fileId;
+    const streamTokenParam = typeof req.query.st === 'string' ? req.query.st : '';
+    let uid: string | null = null;
+
+    if (streamTokenParam) {
+      const payload = verifyToken(streamTokenParam);
+      if (payload && payload.kind === 'owner_stream' && payload.fileId === fileId && payload.uid) {
+        uid = payload.uid;
+      }
+    } else if (req.headers.authorization?.startsWith('Bearer ')) {
+      try {
+        const decoded = await adminAuth.verifyIdToken(
+          req.headers.authorization.slice('Bearer '.length).trim(),
+        );
+        uid = decoded.uid;
+      } catch {
+        uid = null;
+      }
+    }
+
+    if (!uid) {
+      res.status(401).json({ error: 'Accès refusé.' });
+      return;
+    }
+
+    const file = store.files.find((f) => f.id === fileId && f.ownerUid === uid);
+    if (!file) {
+      res.status(404).json({ error: 'Fichier introuvable.' });
+      return;
+    }
+
+    const forceDownload = req.query.download === '1';
+    if (forceDownload && !isDownloadsAllowed(uid)) {
+      res.status(403).json({
+        error: 'Le téléchargement des fichiers est désactivé dans cet espace.',
+      });
+      return;
+    }
+    const inlineTextMode = req.query.inline === 'text';
+    sendFileStream(req, res, file, forceDownload, inlineTextMode);
+  });
+
+  // Share link management (Owner)
+  app.get('/api/vault/shares', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    const shares = store.shares
+      .filter((s) => s.ownerUid === uid)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((s) => ({
+        id: s.id,
+        slug: s.slug,
+        ownerUid: s.ownerUid,
+        ownerName: s.ownerName,
+        title: s.title,
+        fileIds: s.fileIds,
+        lockType: s.lockType,
+        isActive: s.isActive,
+        expiresAt: s.expiresAt,
+        accessCount: s.accessCount,
+        lastAccessAt: s.lastAccessAt,
+        createdAt: s.createdAt,
+      }));
+    res.json({ shares });
+  });
+
+  app.post('/api/vault/shares', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    const titleRaw = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const title = titleRaw.slice(0, 80) || 'Espace partagé';
+    const lockType: LockType = req.body?.lockType === 'password' ? 'password' : 'pin';
+    const secretRaw = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
+    const fileIdsRaw: unknown[] = Array.isArray(req.body?.fileIds) ? req.body.fileIds : [];
+    const ownerNameRaw =
+      typeof req.body?.ownerName === 'string' && req.body.ownerName.trim()
+        ? req.body.ownerName.trim().slice(0, 80)
+        : req.authName || 'Propriétaire';
+
+    const secretErr = validateSecretInput(lockType, secretRaw);
+    if (secretErr) {
+      res.status(400).json({ error: secretErr });
+      return;
+    }
+
+    const ownedFileIdSet = new Set(
+      store.files.filter((f) => f.ownerUid === uid).map((f) => f.id),
+    );
+    const validFileIds: string[] = Array.from(
+      new Set<string>(
+        fileIdsRaw.filter(
+          (id: unknown): id is string => typeof id === 'string' && ownedFileIdSet.has(id),
+        ),
+      ),
+    ).slice(0, 200);
+
+    if (validFileIds.length === 0) {
+      res.status(400).json({ error: 'Sélectionnez au moins un fichier valide à partager.' });
+      return;
+    }
+
+    let expiresAt: string | null = null;
+    if (typeof req.body?.expiresInHours === 'number' && req.body.expiresInHours > 0) {
+      const hours = Math.min(req.body.expiresInHours, 24 * 365);
+      expiresAt = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+    }
+
+    const { salt, hash } = hashSecret(secretRaw);
+    const slug = crypto.randomBytes(9).toString('base64url');
+    const share: StoredShareRecord = {
+      id: crypto.randomUUID(),
+      slug,
+      ownerUid: uid,
+      ownerName: ownerNameRaw,
+      title,
+      fileIds: validFileIds,
+      lockType,
+      secretSalt: salt,
+      secretHash: hash,
+      secretVersion: 1,
+      isActive: true,
+      expiresAt,
+      accessCount: 0,
+      lastAccessAt: null,
+      createdAt: new Date().toISOString(),
+    };
+
+    store.shares.push(share);
+    await persistStore();
+
+    res.status(201).json({
+      share: {
+        id: share.id,
+        slug: share.slug,
+        ownerUid: share.ownerUid,
+        ownerName: share.ownerName,
+        title: share.title,
+        fileIds: share.fileIds,
+        lockType: share.lockType,
+        isActive: share.isActive,
+        expiresAt: share.expiresAt,
+        accessCount: share.accessCount,
+        lastAccessAt: share.lastAccessAt,
+        createdAt: share.createdAt,
+      },
+    });
+  });
+
+  app.patch('/api/vault/shares/:shareId', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    const share = store.shares.find((s) => s.id === req.params.shareId && s.ownerUid === uid);
+    if (!share) {
+      res.status(404).json({ error: 'Lien de partage introuvable.' });
+      return;
+    }
+
+    if (typeof req.body?.isActive === 'boolean') {
+      share.isActive = req.body.isActive;
+    }
+
+    if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+      share.title = req.body.title.trim().slice(0, 80);
+    }
+
+    if (Array.isArray(req.body?.fileIds)) {
+      const ownedFileIdSet = new Set(
+        store.files.filter((f) => f.ownerUid === uid).map((f) => f.id),
+      );
+      const rawIds: unknown[] = req.body.fileIds;
+      const nextIds: string[] = Array.from(
+        new Set<string>(
+          rawIds.filter(
+            (id: unknown): id is string => typeof id === 'string' && ownedFileIdSet.has(id),
+          ),
+        ),
+      ).slice(0, 200);
+      if (nextIds.length === 0) {
+        res.status(400).json({ error: 'Le partage doit contenir au moins un fichier.' });
+        return;
+      }
+      share.fileIds = nextIds;
+    }
+
+    if (typeof req.body?.secret === 'string' && req.body.secret.trim()) {
+      const nextLockType: LockType =
+        req.body.lockType === 'password' || req.body.lockType === 'pin'
+          ? req.body.lockType
+          : share.lockType;
+      const errMsg = validateSecretInput(nextLockType, req.body.secret);
+      if (errMsg) {
+        res.status(400).json({ error: errMsg });
+        return;
+      }
+      const { salt, hash } = hashSecret(req.body.secret.trim());
+      share.lockType = nextLockType;
+      share.secretSalt = salt;
+      share.secretHash = hash;
+      share.secretVersion += 1;
+    }
+
+    await persistStore();
+    res.json({
+      share: {
+        id: share.id,
+        slug: share.slug,
+        ownerUid: share.ownerUid,
+        ownerName: share.ownerName,
+        title: share.title,
+        fileIds: share.fileIds,
+        lockType: share.lockType,
+        isActive: share.isActive,
+        expiresAt: share.expiresAt,
+        accessCount: share.accessCount,
+        lastAccessAt: share.lastAccessAt,
+        createdAt: share.createdAt,
+      },
+    });
+  });
+
+  app.delete('/api/vault/shares/:shareId', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    const idx = store.shares.findIndex((s) => s.id === req.params.shareId && s.ownerUid === uid);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Lien de partage introuvable.' });
+      return;
+    }
+    store.shares.splice(idx, 1);
+    await persistStore();
+    res.json({ deleted: true });
+  });
+
+  // =========================================================================
+  // PUBLIC SHARE UNLOCK & VISITOR ROUTES (Strictly PIN / Password Gated)
+  // =========================================================================
+
+  app.get('/api/share/:slug/info', (req, res) => {
+    const slug = req.params.slug;
+    const share = store.shares.find((s) => s.slug === slug);
+    if (!share) {
+      res.status(404).json({ exists: false, error: 'Lien introuvable ou supprimé.' });
+      return;
+    }
+
+    const isExpired = Boolean(share.expiresAt && Date.now() > Date.parse(share.expiresAt));
+    const activeFilesCount = store.files.filter(
+      (f) => f.ownerUid === share.ownerUid && share.fileIds.includes(f.id),
+    ).length;
+
+    res.json({
+      exists: true,
+      title: share.title,
+      ownerName: share.ownerName,
+      lockType: share.lockType,
+      isActive: share.isActive,
+      isExpired,
+      fileCount: activeFilesCount,
+    });
+  });
+
+  app.post('/api/share/:slug/verify', async (req, res) => {
+    const slug = req.params.slug;
+    const clientKey = getClientKey(req, slug);
+    const now = Date.now();
+
+    const tracker = failedVerifyAttempts.get(clientKey);
+    if (tracker && now < tracker.resetAt && tracker.count >= MAX_VERIFY_ATTEMPTS) {
+      const retryAfterSeconds = Math.ceil((tracker.resetAt - now) / 1000);
+      res.status(429).json({
+        error: `Trop de tentatives incorrectes. Réessayez dans ${retryAfterSeconds}s.`,
+        retryAfterSeconds,
+      });
+      return;
+    }
+
+    const share = store.shares.find((s) => s.slug === slug);
+    if (!share) {
+      res.status(404).json({ error: 'Lien de partage introuvable.' });
+      return;
+    }
+
+    if (!share.isActive) {
+      res.status(403).json({ error: 'Ce lien a été désactivé par son propriétaire.' });
+      return;
+    }
+
+    if (share.expiresAt && now > Date.parse(share.expiresAt)) {
+      res.status(403).json({ error: 'Ce lien de partage a expiré.' });
+      return;
+    }
+
+    const secret = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
+    if (!secret) {
+      res.status(400).json({ error: 'Veuillez saisir le code requis.' });
+      return;
+    }
+
+    const valid = verifySecret(secret, share.secretSalt, share.secretHash);
+    if (!valid) {
+      const current = failedVerifyAttempts.get(clientKey);
+      if (!current || now >= current.resetAt) {
+        failedVerifyAttempts.set(clientKey, { count: 1, resetAt: now + VERIFY_WINDOW_MS });
+      } else {
+        current.count += 1;
+      }
+      const remaining = Math.max(
+        0,
+        MAX_VERIFY_ATTEMPTS - (failedVerifyAttempts.get(clientKey)?.count ?? 1),
+      );
+      res.status(401).json({
+        error:
+          remaining > 0
+            ? `Code incorrect (${remaining} tentative${remaining > 1 ? 's' : ''} restante${remaining > 1 ? 's' : ''}).`
+            : 'Code incorrect. Accès temporairement bloqué pendant 5 minutes.',
+      });
+      return;
+    }
+
+    failedVerifyAttempts.delete(clientKey);
+    share.accessCount += 1;
+    share.lastAccessAt = new Date(now).toISOString();
+    await persistStore();
+
+    const exp = now + 2 * 60 * 60 * 1000; // 2-hour unlocked session in memory
+    const accessToken = signToken({
+      kind: 'share_session',
+      slug: share.slug,
+      shareId: share.id,
+      secretVersion: share.secretVersion,
+      exp,
+    });
+
+    res.json({
+      accessToken,
+      expiresAt: new Date(exp).toISOString(),
+    });
+  });
+
+  app.get('/api/share/:slug/files', (req, res) => {
+    const slug = req.params.slug;
+    const header = req.headers.authorization;
+    const token = header?.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
+    const payload = verifyToken(token);
+
+    if (!payload || payload.kind !== 'share_session' || payload.slug !== slug) {
+      res.status(401).json({ error: 'Session verrouillée ou expirée.' });
+      return;
+    }
+
+    const share = store.shares.find((s) => s.slug === slug && s.id === payload.shareId);
+    if (
+      !share ||
+      !share.isActive ||
+      share.secretVersion !== payload.secretVersion ||
+      (share.expiresAt && Date.now() > Date.parse(share.expiresAt))
+    ) {
+      res.status(403).json({ error: 'L’accès à ce partage a été révoqué ou a expiré.' });
+      return;
+    }
+
+    const now = Date.now();
+    const sharedFiles = store.files
+      .filter((f) => f.ownerUid === share.ownerUid && share.fileIds.includes(f.id))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((f) => ({
+        id: f.id,
+        originalName: f.originalName,
+        mimeType: f.mimeType,
+        size: f.size,
+        category: categorizeFile(f.originalName, f.mimeType),
+        folder: f.folder,
+        createdAt: f.createdAt,
+        canPreviewInline: canPreviewInline(f.mimeType, f.originalName),
+        previewKind: getPreviewKind(f.originalName, f.mimeType),
+        mediaToken: signToken({
+          kind: 'share_media',
+          slug: share.slug,
+          shareId: share.id,
+          secretVersion: share.secretVersion,
+          fileId: f.id,
+          exp: now + 60 * 60 * 1000,
+        }),
+      }));
+
+    res.json({
+      title: share.title,
+      ownerName: share.ownerName,
+      allowDownloads: isDownloadsAllowed(share.ownerUid),
+      antiCapture: isAntiCaptureEnabled(share.ownerUid),
+      files: sharedFiles,
+    });
+  });
+
+  app.get('/api/share/:slug/media/:fileId', (req, res) => {
+    const { slug, fileId } = req.params;
+    const mt = typeof req.query.mt === 'string' ? req.query.mt : '';
+    const header = req.headers.authorization;
+    const bearer = header?.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
+
+    let authorizedShareId: string | undefined;
+    let authorizedVersion: number | undefined;
+
+    if (mt) {
+      const p = verifyToken(mt);
+      if (p && p.kind === 'share_media' && p.slug === slug && p.fileId === fileId) {
+        authorizedShareId = p.shareId;
+        authorizedVersion = p.secretVersion;
+      }
+    } else if (bearer) {
+      const p = verifyToken(bearer);
+      if (p && p.kind === 'share_session' && p.slug === slug) {
+        authorizedShareId = p.shareId;
+        authorizedVersion = p.secretVersion;
+      }
+    }
+
+    if (!authorizedShareId) {
+      res.status(401).json({ error: 'Accès non autorisé.' });
+      return;
+    }
+
+    const share = store.shares.find((s) => s.slug === slug && s.id === authorizedShareId);
+    if (
+      !share ||
+      !share.isActive ||
+      share.secretVersion !== authorizedVersion ||
+      (share.expiresAt && Date.now() > Date.parse(share.expiresAt)) ||
+      !share.fileIds.includes(fileId)
+    ) {
+      res.status(403).json({ error: 'Accès révoqué ou expiré.' });
+      return;
+    }
+
+    const file = store.files.find((f) => f.id === fileId && f.ownerUid === share.ownerUid);
+    if (!file) {
+      res.status(404).json({ error: 'Fichier introuvable.' });
+      return;
+    }
+
+    const forceDownload = req.query.download === '1';
+    if (forceDownload && !isDownloadsAllowed(share.ownerUid)) {
+      res.status(403).json({
+        error: 'Le téléchargement des fichiers est désactivé par le propriétaire.',
+      });
+      return;
+    }
+    const inlineTextMode = req.query.inline === 'text';
+    sendFileStream(req, res, file, forceDownload, inlineTextMode);
+  });
+
+  // =========================================================================
+  // VITE / STATIC SPA SERVING
+  // =========================================================================
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: { server: httpServer },
+        watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  const PORT = Number(process.env.PORT || 3000);
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Voûte server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

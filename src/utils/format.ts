@@ -1,0 +1,78 @@
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 o';
+  const units = ['o', 'Ko', 'Mo', 'Go', 'To'];
+  const exp = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const value = bytes / Math.pow(1024, exp);
+  const formatted = exp === 0 ? String(Math.round(value)) : value.toFixed(value >= 10 ? 1 : 2);
+  return `${formatted.replace('.', ',')} ${units[exp]}`;
+}
+
+export function formatDate(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '—';
+  return new Intl.DateTimeFormat('fr-FR', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
+}
+
+export function getShareUrl(slug: string): string {
+  if (typeof window === 'undefined') return `/s/${slug}`;
+  return `${window.location.origin}/s/${slug}`;
+}
+
+export function extractShareSlug(rawInput: string): string | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+
+  try {
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      const url = new URL(trimmed);
+      const match = url.pathname.match(/\/s\/([A-Za-z0-9_-]+)/);
+      if (match?.[1]) return match[1];
+      const q = url.searchParams.get('share');
+      if (q && /^[A-Za-z0-9_-]+$/.test(q)) return q;
+    }
+  } catch {
+    // Fall through to path/code parsing
+  }
+
+  const pathMatch = trimmed.match(/\/s\/([A-Za-z0-9_-]+)/);
+  if (pathMatch?.[1]) return pathMatch[1];
+
+  if (/^[A-Za-z0-9_-]{6,32}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  return null;
+}
+
+export function categoryLabel(category: string): string {
+  switch (category) {
+    case 'photo':
+      return 'Photo';
+    case 'video':
+      return 'Vidéo';
+    case 'audio':
+      return 'Audio';
+    case 'document':
+      return 'Document';
+    case 'webtoon':
+      return 'Webtoon';
+    default:
+      return 'Fichier';
+  }
+}
+
+const naturalCollator = new Intl.Collator('fr', {
+  numeric: true,
+  sensitivity: 'base',
+});
+
+export function naturalCompare(a: string, b: string): number {
+  return naturalCollator.compare(a, b);
+}

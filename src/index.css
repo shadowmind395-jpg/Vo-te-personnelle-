@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    color: #0f172a;
+    background-color: #f8fafc;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+.anti-capture-surface {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.anti-capture-surface img,
+.anti-capture-surface video,
+.anti-capture-surface canvas {
+  -webkit-user-drag: none;
+  user-drag: none;
+}
+
+@media print {
+  body.anti-capture-print-block * {
+    display: none !important;
+  }
+
+  body.anti-capture-print-block::after {
+    content: "Impression désactivée par la protection de cette voûte.";
+    display: block;
+    padding: 48px 24px;
+    text-align: center;
+    font-family: var(--font-sans);
+    font-size: 16px;
+    color: #0f172a;
+  }
+}
