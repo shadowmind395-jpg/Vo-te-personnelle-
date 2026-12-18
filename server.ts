@@ -86,20 +86,28 @@ const S3_STORE_KEY = 'voute/store.json';
 interface S3StorageConfig {
   client: S3Client;
   bucket: string;
+  endpointHost: string;
+  region: string;
+}
+
+function stripOuterQuotes(value: string | undefined): string {
+  if (!value) return '';
+  return value.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
 }
 
 function createS3Storage(): S3StorageConfig | null {
-  const bucket = process.env.S3_BUCKET?.trim();
+  const bucket = stripOuterQuotes(process.env.S3_BUCKET);
   const accessKeyId = process.env.S3_ACCESS_KEY_ID?.trim();
   const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY?.trim();
-  const endpointRaw = process.env.S3_ENDPOINT?.trim();
-  const region = process.env.S3_REGION?.trim() || 'auto';
+  const endpointRaw = stripOuterQuotes(process.env.S3_ENDPOINT);
+  const region = stripOuterQuotes(process.env.S3_REGION) || 'auto';
 
   if (!bucket || !accessKeyId || !secretAccessKey) {
     return null;
   }
 
   let endpoint: string | undefined;
+  let endpointHost = 'aws-default';
   if (endpointRaw) {
     try {
       const normalizedRaw = /^[a-z]+:\/\//i.test(endpointRaw)
@@ -109,19 +117,38 @@ function createS3Storage(): S3StorageConfig | null {
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
         throw new Error('Invalid S3 endpoint protocol');
       }
-      // Strip trailing /<bucket> if copied directly from Backblaze B2 UI
+      // Strip trailing /<bucket> or /file/<bucket> if copied from Backblaze B2 UI
       const trimmedPath = parsed.pathname.replace(/\/+$/, '');
-      if (trimmedPath === `/${bucket}`) {
+      if (trimmedPath === `/${bucket}` || trimmedPath === `/file/${bucket}` || trimmedPath === '/file') {
         parsed.pathname = '/';
       } else {
         parsed.pathname = trimmedPath || '/';
       }
+      // If a Backblaze B2 download-only URL (fXXX.backblazeb2.com) was supplied instead of the S3 endpoint,
+      // automatically switch to s3.<region>.backblazeb2.com when S3_REGION matches a B2 region.
+      if (/^f\d+\.backblazeb2\.com$/i.test(parsed.hostname)) {
+        if (/^[a-z]{2}-[a-z]+-\d{3}$/i.test(region)) {
+          const correctedHost = `s3.${region.toLowerCase()}.backblazeb2.com`;
+          console.warn(
+            `S3_ENDPOINT points to Backblaze download host (${parsed.hostname}); using S3 endpoint https://${correctedHost} instead. Please update S3_ENDPOINT in your environment variables.`,
+          );
+          parsed.hostname = correctedHost;
+          parsed.pathname = '/';
+        } else {
+          console.error(
+            `S3_ENDPOINT (${parsed.hostname}) is a Backblaze download-only host, not an S3 API endpoint (expected https://s3.<region>.backblazeb2.com).`,
+          );
+        }
+      }
       endpoint = parsed.toString().replace(/\/$/, '');
+      endpointHost = `${parsed.hostname}${parsed.pathname === '/' ? '' : parsed.pathname}`;
     } catch {
       console.error('Invalid S3_ENDPOINT URL; falling back to local storage.');
       return null;
     }
   }
+
+  console.log(`S3 storage configured: endpoint=${endpointHost} region=${region} bucket=${bucket}`);
 
   const client = new S3Client({
     region,
@@ -136,7 +163,7 @@ function createS3Storage(): S3StorageConfig | null {
     },
   });
 
-  return { client, bucket };
+  return { client, bucket, endpointHost, region };
 }
 
 const s3Storage = createS3Storage();
@@ -167,6 +194,9 @@ function getS3ErrorMeta(err: unknown): {
 function getFriendlyS3WriteError(err: unknown): string {
   const { name, code, httpStatusCode } = getS3ErrorMeta(err);
   const tag = `${name} ${code}`;
+  if (httpStatusCode === 405) {
+    return 'Endpoint S3 incorrect (utilisez https://s3.us-east-005.backblazeb2.com dans S3_ENDPOINT sur Render).';
+  }
   if (
     httpStatusCode === 403 ||
     /AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|Unauthorized/i.test(tag)
