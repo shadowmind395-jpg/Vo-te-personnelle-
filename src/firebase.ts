@@ -1,4 +1,4 @@
-import { initializeApp } from 'firebase/app';
+import { getApp, getApps, initializeApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
@@ -11,6 +11,7 @@ import {
   getDoc,
   getDocFromServer,
   getFirestore,
+  initializeFirestore,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -18,8 +19,15 @@ import {
 import firebaseConfig from '../firebase-applet-config.json';
 import type { LockType, VaultProfile } from './types';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const isNewApp = getApps().length === 0;
+const app = isNewApp ? initializeApp(firebaseConfig) : getApp();
+export const db = isNewApp
+  ? initializeFirestore(
+      app,
+      { experimentalAutoDetectLongPolling: true },
+      firebaseConfig.firestoreDatabaseId,
+    )
+  : getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 
 const googleProvider = new GoogleAuthProvider();

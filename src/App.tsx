@@ -51,13 +51,17 @@ function VaultApp() {
       if (nextUser) {
         try {
           const loadedProfile = await loadOrCreateVaultProfile(nextUser);
+          setAuthError(null);
           setProfile(loadedProfile);
         } catch (err) {
-          setAuthError(
-            err instanceof Error
-              ? err.message
-              : 'Impossible de charger votre profil.',
-          );
+          const raw = err instanceof Error ? err.message : '';
+          if (raw.includes('offline') || raw.includes('unavailable')) {
+            setAuthError(
+              'Connexion au serveur momentanément indisponible. Vérifiez votre réseau et réessayez.',
+            );
+          } else {
+            setAuthError('Impossible de charger votre profil. Réessayez dans un instant.');
+          }
         }
       } else {
         setProfile(null);
@@ -82,7 +86,12 @@ function VaultApp() {
     setAuthError(null);
     setSigningIn(true);
     try {
-      await signInWithGoogle();
+      if (auth.currentUser && !profile) {
+        const loadedProfile = await loadOrCreateVaultProfile(auth.currentUser);
+        setProfile(loadedProfile);
+      } else {
+        await signInWithGoogle();
+      }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Connexion annulée ou refusée.';
