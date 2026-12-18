@@ -4,17 +4,18 @@ import {
   Copy,
   Eye,
   EyeOff,
+  FolderLock,
   KeyRound,
   Lock,
   RefreshCw,
   X,
 } from 'lucide-react';
-import { formatBytes, getShareUrl } from '../utils/format';
-import type { LockType, ShareLink, VaultFile } from '../types';
+import { getShareUrl } from '../utils/format';
+import type { LockType, ShareLink } from '../types';
 
 interface ShareModalProps {
-  files: VaultFile[];
-  initialSelectedFileIds: string[];
+  vaultName: string;
+  totalFilesCount: number;
   defaultLockType: LockType;
   ownerName: string;
   editingShare?: ShareLink | null;
@@ -24,8 +25,8 @@ interface ShareModalProps {
 }
 
 export const ShareModal: React.FC<ShareModalProps> = ({
-  files,
-  initialSelectedFileIds,
+  vaultName,
+  totalFilesCount,
   defaultLockType,
   ownerName,
   editingShare,
@@ -34,14 +35,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
   onSaved,
 }) => {
   const [title, setTitle] = useState(
-    editingShare?.title ||
-      (initialSelectedFileIds.length === 1
-        ? files.find((f) => f.id === initialSelectedFileIds[0])?.originalName ||
-          'Partage privé'
-        : 'Espace partagé privé'),
-  );
-  const [selectedIds, setSelectedIds] = useState<string[]>(
-    editingShare?.fileIds || initialSelectedFileIds,
+    editingShare?.title || vaultName || 'Mon espace personnel',
   );
   const [lockType, setLockType] = useState<LockType>(
     editingShare?.lockType || defaultLockType,
@@ -58,12 +52,6 @@ export const ShareModal: React.FC<ShareModalProps> = ({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedAll, setCopiedAll] = useState(false);
 
-  const toggleFile = (id: string) => {
-    setSelectedIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
-    );
-  };
-
   const generateRandomPin = () => {
     const array = new Uint32Array(1);
     crypto.getRandomValues(array);
@@ -76,11 +64,6 @@ export const ShareModal: React.FC<ShareModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-
-    if (selectedIds.length === 0) {
-      setError('Sélectionnez au moins un fichier à inclure dans ce lien.');
-      return;
-    }
 
     const trimmedSecret = secret.trim();
     if (!editingShare || trimmedSecret.length > 0) {
@@ -106,8 +89,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
       const method = editingShare ? 'PATCH' : 'POST';
 
       const payload: Record<string, unknown> = {
-        title: title.trim() || 'Espace partagé privé',
-        fileIds: selectedIds,
+        title: title.trim() || vaultName || 'Mon espace personnel',
         lockType,
         ownerName,
       };
@@ -127,7 +109,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
         body: JSON.stringify(payload),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.error || 'Impossible d’enregistrer le lien.');
         setSubmitting(false);
@@ -179,14 +161,12 @@ export const ShareModal: React.FC<ShareModalProps> = ({
           <div className="flex items-start justify-between gap-4 mb-6">
             <div>
               <h3 className="text-lg font-semibold text-slate-900">
-                Lien unique prêt à être partagé
+                Lien d’accès prêt à être partagé
               </h3>
               <p className="text-sm text-slate-600 mt-1">
-                Seules les personnes ayant ce lien et votre code secret pourront accéder aux{' '}
-                <span className="tabular-nums font-medium">
-                  {createdShare.share.fileIds.length}
-                </span>{' '}
-                fichier(s).
+                Toute personne ayant ce lien et ce code secret aura accès à
+                l’ensemble de votre espace personnel ({totalFilesCount} élément
+                {totalFilesCount > 1 ? 's' : ''}).
               </p>
             </div>
             <button
@@ -202,7 +182,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
           <div className="space-y-4">
             <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
               <div className="text-xs font-medium text-slate-500 mb-1.5">
-                Lien unique d’accès
+                Lien d’accès à votre espace
               </div>
               <div className="flex items-center gap-2">
                 <input
@@ -281,16 +261,16 @@ export const ShareModal: React.FC<ShareModalProps> = ({
       className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
-      aria-label={editingShare ? 'Modifier le lien partagé' : 'Créer un lien protégé'}
+      aria-label={editingShare ? 'Modifier le lien d’accès' : 'Créer un lien d’accès protégé'}
     >
-      <div className="bg-white border border-slate-200 rounded-xl max-w-xl w-full max-h-[90vh] flex flex-col shadow-xl">
+      <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full max-h-[90vh] flex flex-col shadow-xl">
         <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-slate-200">
           <div className="flex items-center gap-2.5">
             <Lock className="w-4 h-4 text-blue-600" />
             <h3 className="text-base font-semibold text-slate-900">
               {editingShare
-                ? 'Modifier le lien de partage'
-                : 'Créer un lien unique protégé'}
+                ? 'Modifier le lien d’accès'
+                : 'Créer un lien d’accès protégé'}
             </h3>
           </div>
           <button
@@ -304,12 +284,22 @@ export const ShareModal: React.FC<ShareModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 overflow-y-auto space-y-5">
+          <div className="p-3.5 bg-blue-50/70 border border-blue-200 rounded-lg flex items-start gap-3">
+            <FolderLock className="w-4 h-4 text-blue-600 mt-0.5 shrink-0" />
+            <p className="text-xs text-slate-700 leading-relaxed">
+              Ce lien ouvre l’accès à <strong>tout votre espace personnel</strong>{' '}
+              ({totalFilesCount} élément{totalFilesCount > 1 ? 's' : ''} actuellement,
+              ainsi que vos prochains ajouts) uniquement aux personnes disposant du code
+              secret.
+            </p>
+          </div>
+
           <div>
             <label
               htmlFor="share-title"
               className="block text-xs font-medium text-slate-700 mb-1.5"
             >
-              Nom du partage
+              Nom affiché pour ce lien
             </label>
             <input
               id="share-title"
@@ -318,7 +308,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
               maxLength={80}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="Ex. Photos famille, Vidéo projet..."
+              placeholder="Ex. Mon espace personnel"
               className="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
             />
           </div>
@@ -326,7 +316,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
           {/* Lock Type Segmented Control */}
           <div>
             <span className="block text-xs font-medium text-slate-700 mb-1.5">
-              Mode de verrouillage demandé au visiteur
+              Mode de verrouillage demandé à l’entrée
             </span>
             <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
               <button
@@ -441,56 +431,6 @@ export const ShareModal: React.FC<ShareModalProps> = ({
             </div>
           )}
 
-          {/* File Selector */}
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <span className="text-xs font-medium text-slate-700">
-                Fichiers accessibles via ce lien ({selectedIds.length}/{files.length})
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  setSelectedIds(
-                    selectedIds.length === files.length
-                      ? []
-                      : files.map((f) => f.id),
-                  )
-                }
-                className="text-xs font-medium text-blue-600 hover:text-blue-700"
-              >
-                {selectedIds.length === files.length
-                  ? 'Tout désélectionner'
-                  : 'Tout sélectionner'}
-              </button>
-            </div>
-            <div className="border border-slate-200 rounded-lg max-h-48 overflow-y-auto divide-y divide-slate-100">
-              {files.map((file) => {
-                const checked = selectedIds.includes(file.id);
-                return (
-                  <label
-                    key={file.id}
-                    className="flex items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-slate-50 cursor-pointer"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleFile(file.id)}
-                        className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-                      />
-                      <span className="text-sm text-slate-800 truncate">
-                        {file.originalName}
-                      </span>
-                    </div>
-                    <span className="text-xs text-slate-500 tabular-nums shrink-0">
-                      {formatBytes(file.size)}
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
-          </div>
-
           {error && (
             <div className="px-3.5 py-2.5 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg">
               {error}
@@ -514,7 +454,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
                 ? 'Enregistrement...'
                 : editingShare
                   ? 'Mettre à jour'
-                  : 'Générer le lien protégé'}
+                  : 'Générer le lien d’accès'}
             </button>
           </div>
         </form>

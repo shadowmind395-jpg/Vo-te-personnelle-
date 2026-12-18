@@ -57,6 +57,7 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
 
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | FileCategory>('all');
+  const [folderFilter, setFolderFilter] = useState<string>('all');
   const [sortOrder, setSortOrder] = useState<'natural' | 'recent'>('natural');
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [progressMap, setProgressMap] = useState<
@@ -76,7 +77,7 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
     setSecret('');
     setVerifyError(null);
 
-    fetch(`/api/share/${encodeURIComponent(slug)}/info`)
+    fetch(`/api/share/${encodeURIComponent(slug)}/info`, { cache: 'no-store' })
       .then(async (res) => {
         const data = await res.json();
         if (!active) return;
@@ -104,6 +105,7 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
     try {
       const res = await fetch(`/api/share/${encodeURIComponent(slug)}/files`, {
         headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
       });
       const data = await res.json();
       if (!res.ok) {
@@ -168,10 +170,19 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
     setPreviewIndex(null);
   };
 
+  const availableFolders = useMemo(() => {
+    const set = new Set<string>();
+    files.forEach((f) => set.add(f.folder || 'Général'));
+    return Array.from(set).sort((a, b) => naturalCompare(a, b));
+  }, [files]);
+
   const filteredFiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = files.filter((f) => {
       if (categoryFilter !== 'all' && f.category !== categoryFilter) return false;
+      if (folderFilter !== 'all' && (f.folder || 'Général') !== folderFilter) {
+        return false;
+      }
       if (
         q &&
         !f.originalName.toLowerCase().includes(q) &&
@@ -186,7 +197,7 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
       return [...list].sort((a, b) => naturalCompare(a.originalName, b.originalName));
     }
     return [...list].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }, [files, searchQuery, categoryFilter, sortOrder]);
+  }, [files, searchQuery, categoryFilter, folderFilter, sortOrder]);
 
   const previewItems: PreviewableItem[] = useMemo(
     () =>
@@ -461,8 +472,8 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
           <div>
             <h1 className="text-2xl font-bold text-slate-900">{info.title}</h1>
             <p className="text-sm text-slate-600 mt-1 tabular-nums">
-              Espace partagé par {info.ownerName} · {files.length} fichier
-              {files.length > 1 ? 's' : ''} autorisé{files.length > 1 ? 's' : ''}
+              Espace personnel de {info.ownerName} · {files.length} élément
+              {files.length > 1 ? 's' : ''}
             </p>
           </div>
           <button
@@ -477,30 +488,54 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
 
         {/* Filter, Sort & Search Bar */}
         <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4 pb-6 border-b border-slate-200 mb-6">
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto">
-            {(
-              [
-                ['all', 'Tous'],
-                ['webtoon', 'Webtoons'],
-                ['photo', 'Photos'],
-                ['video', 'Vidéos'],
-                ['document', 'Documents'],
-                ['other', 'Autres'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setCategoryFilter(key)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  categoryFilter === key
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto">
+              {(
+                [
+                  ['all', 'Tous'],
+                  ['webtoon', 'Webtoons'],
+                  ['photo', 'Photos'],
+                  ['video', 'Vidéos'],
+                  ['document', 'Documents'],
+                  ['other', 'Autres'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setCategoryFilter(key);
+                    setPreviewIndex(null);
+                  }}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    categoryFilter === key
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {availableFolders.length > 1 && (
+              <select
+                aria-label="Filtrer par série ou dossier"
+                value={folderFilter}
+                onChange={(e) => {
+                  setFolderFilter(e.target.value);
+                  setPreviewIndex(null);
+                }}
+                className="px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none"
               >
-                {label}
-              </button>
-            ))}
+                <option value="all">Toutes les séries / dossiers</option>
+                {availableFolders.map((folder) => (
+                  <option key={folder} value={folder}>
+                    {folder}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
@@ -608,7 +643,7 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
                       <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-1 tabular-nums truncate">
                         <span>{formatBytes(file.size)}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{categoryLabel(file.category)}</span>
+                        <span>{file.folder || categoryLabel(file.category)}</span>
                         {saved?.page && saved.totalPages && (
                           <>
                             <span aria-hidden="true">·</span>

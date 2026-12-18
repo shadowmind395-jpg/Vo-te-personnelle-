@@ -39,6 +39,7 @@ export interface ShareLink {
   ownerName: string;
   title: string;
   fileIds: string[];
+  fileCount?: number;
   lockType: LockType;
   isActive: boolean;
   expiresAt: string | null;

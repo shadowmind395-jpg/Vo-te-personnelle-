@@ -196,11 +196,11 @@ export const AuthLanding: React.FC<AuthLandingProps> = ({
             </div>
             <div id="partage">
               <h2 className="text-base font-semibold text-slate-900">
-                02. Liens uniques ciblés
+                02. Lien d’accès unique à votre espace
               </h2>
               <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-                Sélectionnez un fichier précis ou plusieurs éléments et générez un
-                lien unique que vous pouvez désactiver ou supprimer à tout instant.
+                Générez un lien unique ouvrant votre espace personnel avec tout ce
+                qu’il contient, désactivable ou supprimable à tout instant.
               </p>
             </div>
             <div>

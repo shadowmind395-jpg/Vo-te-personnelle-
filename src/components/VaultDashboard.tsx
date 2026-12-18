@@ -104,9 +104,8 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [shareModalState, setShareModalState] = useState<{
     open: boolean;
-    initialIds: string[];
     editingShare: ShareLink | null;
-  }>({ open: false, initialIds: [], editingShare: null });
+  }>({ open: false, editingShare: null });
 
   const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
 
@@ -147,9 +146,11 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       const [filesRes, sharesRes] = await Promise.all([
         fetch('/api/vault/files', {
           headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
         }),
         fetch('/api/vault/shares', {
           headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
         }),
       ]);
 
@@ -250,6 +251,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
 
     try {
       const token = await getIdToken();
+      let failedMoves = 0;
       for (const id of ids) {
         const res = await fetch(`/api/vault/files/${encodeURIComponent(id)}`, {
           method: 'PATCH',
@@ -259,14 +261,19 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
           },
           body: JSON.stringify({ folder }),
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (res.ok && data.file) {
           setFiles((prev) =>
             prev.map((f) =>
               f.id === id ? { ...f, folder: data.file.folder } : f,
             ),
           );
+        } else {
+          failedMoves += 1;
         }
+      }
+      if (failedMoves > 0) {
+        setErrorMsg('Certains fichiers n’ont pas pu être déplacés.');
       }
       setSelectedFileIds([]);
     } catch {
@@ -274,14 +281,18 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     }
   };
 
-  const handleDeleteFile = async (fileId: string) => {
+  const handleDeleteFile = async (fileId: string): Promise<boolean> => {
     try {
       const token = await getIdToken();
       const res = await fetch(`/api/vault/files/${encodeURIComponent(fileId)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok && res.status !== 404) {
+        setErrorMsg(data.error || 'Impossible de supprimer le fichier.');
+        return false;
+      }
       setFiles((prev) => prev.filter((f) => f.id !== fileId));
       setSelectedFileIds((prev) => prev.filter((id) => id !== fileId));
       setShares((prev) =>
@@ -290,18 +301,22 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
           fileIds: s.fileIds.filter((id) => id !== fileId),
         })),
       );
+      return true;
     } catch {
       setErrorMsg('Impossible de supprimer le fichier.');
+      return false;
     }
   };
 
   const handleBulkDelete = async () => {
     if (selectedFileIds.length === 0) return;
     const ids = [...selectedFileIds];
+    const remaining: string[] = [];
     for (const id of ids) {
-      await handleDeleteFile(id);
+      const ok = await handleDeleteFile(id);
+      if (!ok) remaining.push(id);
     }
-    setSelectedFileIds([]);
+    setSelectedFileIds(remaining);
   };
 
   const handleToggleShareActive = async (share: ShareLink) => {
@@ -315,8 +330,11 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         },
         body: JSON.stringify({ isActive: !share.isActive }),
       });
-      const data = await res.json();
-      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Erreur lors de la mise à jour du lien.');
+        return;
+      }
       setShares((prev) =>
         prev.map((s) => (s.id === share.id ? data.share : s)),
       );
@@ -332,7 +350,11 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok && res.status !== 404) {
+        setErrorMsg(data.error || 'Erreur lors de la suppression du lien.');
+        return;
+      }
       setShares((prev) => prev.filter((s) => s.id !== shareId));
     } catch {
       setErrorMsg('Erreur lors de la suppression du lien.');
@@ -644,23 +666,19 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             </div>
           </div>
 
-          {activeTab !== 'shares' && files.length > 0 && (
+          {activeTab !== 'shares' && (
             <button
               type="button"
               onClick={() =>
                 setShareModalState({
                   open: true,
-                  initialIds:
-                    selectedFileIds.length > 0
-                      ? selectedFileIds
-                      : [files[0].id],
                   editingShare: null,
                 })
               }
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap self-start md:self-auto"
             >
               <Share2 className="w-4 h-4 text-blue-600" />
-              <span>Créer un lien protégé par PIN</span>
+              <span>Créer un lien d’accès (PIN)</span>
             </button>
           )}
         </div>
@@ -871,20 +889,6 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   <button
                     type="button"
                     onClick={() =>
-                      setShareModalState({
-                        open: true,
-                        initialIds: selectedFileIds,
-                        editingShare: null,
-                      })
-                    }
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors whitespace-nowrap"
-                  >
-                    <Share2 className="w-3.5 h-3.5" />
-                    <span>Partager la sélection (PIN)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
                       setMoveModalState({
                         open: true,
                         fileIds: selectedFileIds,
@@ -1064,20 +1068,6 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                             <button
                               type="button"
                               onClick={() =>
-                                setShareModalState({
-                                  open: true,
-                                  initialIds: [file.id],
-                                  editingShare: null,
-                                })
-                              }
-                              aria-label={`Partager ${file.originalName}`}
-                              className="p-1.5 text-slate-500 hover:text-blue-600 rounded-md hover:bg-blue-50"
-                            >
-                              <Share2 className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
                                 setMoveModalState({
                                   open: true,
                                   fileIds: [file.id],
@@ -1196,19 +1186,6 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setShareModalState({
-                                    open: true,
-                                    initialIds: [file.id],
-                                    editingShare: null,
-                                  })
-                                }
-                                className="text-xs font-medium text-blue-600 hover:text-blue-700"
-                              >
-                                Partager
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
                                   setMoveModalState({
                                     open: true,
                                     fileIds: [file.id],
@@ -1258,24 +1235,23 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">
-                  Liens uniques & codes d’accès
+                  Liens d’accès à votre espace personnel
                 </h2>
                 <p className="text-xs text-slate-600 mt-1">
-                  Chaque lien exige le code PIN ou mot de passe que vous avez défini.
-                  Vous pouvez suspendre ou modifier un code à tout moment.
+                  Chaque lien donne accès à tout le contenu de votre espace personnel
+                  après saisie du code PIN ou mot de passe défini. Vous pouvez suspendre
+                  ou modifier un code à tout moment.
                 </p>
               </div>
               <button
                 type="button"
-                disabled={files.length === 0}
                 onClick={() =>
                   setShareModalState({
                     open: true,
-                    initialIds: files.map((f) => f.id),
                     editingShare: null,
                   })
                 }
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <KeyRound className="w-4 h-4" />
                 <span>Nouveau lien protégé</span>
@@ -1286,12 +1262,12 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
               <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
                 <KeyRound className="w-8 h-8 text-slate-400 mx-auto mb-3" />
                 <h3 className="text-base font-semibold text-slate-900">
-                  Aucun lien partagé pour l’instant
+                  Aucun lien d’accès pour l’instant
                 </h3>
                 <p className="text-sm text-slate-600 mt-1 max-w-md mx-auto">
-                  {files.length === 0
-                    ? 'Ajoutez d’abord des fichiers dans votre espace personnel pour pouvoir les partager.'
-                    : 'Créez un lien unique avec code PIN ou mot de passe pour donner accès à vos fichiers.'}
+                  Créez un lien unique avec code PIN ou mot de passe pour permettre à
+                  vos invités d’ouvrir votre espace personnel et tout ce qu’il
+                  contient.
                 </p>
               </div>
             ) : (
@@ -1338,8 +1314,8 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                           </span>
                           <span aria-hidden="true">·</span>
                           <span>
-                            {share.fileIds.length} fichier
-                            {share.fileIds.length > 1 ? 's' : ''}
+                            Accès complet ({files.length} élément
+                            {files.length > 1 ? 's' : ''})
                           </span>
                           <span aria-hidden="true">·</span>
                           <span>
@@ -1392,7 +1368,6 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                           onClick={() =>
                             setShareModalState({
                               open: true,
-                              initialIds: share.fileIds,
                               editingShare: share,
                             })
                           }
@@ -1732,14 +1707,14 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
 
       {shareModalState.open && (
         <ShareModal
-          files={files}
-          initialSelectedFileIds={shareModalState.initialIds}
+          vaultName={profile.vaultName}
+          totalFilesCount={files.length}
           defaultLockType={profile.defaultLockType}
           ownerName={profile.displayName}
           editingShare={shareModalState.editingShare}
           getIdToken={getIdToken}
           onClose={() =>
-            setShareModalState({ open: false, initialIds: [], editingShare: null })
+            setShareModalState({ open: false, editingShare: null })
           }
           onSaved={(saved) => {
             setShares((prev) => {

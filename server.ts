@@ -4,7 +4,14 @@ import http from 'http';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { Readable } from 'stream';
 import multer from 'multer';
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import { fileURLToPath } from 'url';
 import { initializeApp, getApps, getApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
@@ -74,12 +81,84 @@ interface VaultStore {
   ownerSettings: Record<string, OwnerSettings>;
 }
 
-function loadStore(): VaultStore {
-  if (!fs.existsSync(DB_PATH)) {
-    return { files: [], shares: [], ownerSettings: {} };
+const S3_STORE_KEY = 'voute/store.json';
+
+interface S3StorageConfig {
+  client: S3Client;
+  bucket: string;
+}
+
+function createS3Storage(): S3StorageConfig | null {
+  const bucket = process.env.S3_BUCKET?.trim();
+  const accessKeyId = process.env.S3_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY?.trim();
+  const endpointRaw = process.env.S3_ENDPOINT?.trim();
+  const region = process.env.S3_REGION?.trim() || 'auto';
+
+  if (!bucket || !accessKeyId || !secretAccessKey) {
+    return null;
   }
+
+  let endpoint: string | undefined;
+  if (endpointRaw) {
+    try {
+      const normalizedRaw = /^[a-z]+:\/\//i.test(endpointRaw)
+        ? endpointRaw
+        : `https://${endpointRaw}`;
+      const parsed = new URL(normalizedRaw);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error('Invalid S3 endpoint protocol');
+      }
+      // Strip trailing /<bucket> if copied directly from Backblaze B2 UI
+      const trimmedPath = parsed.pathname.replace(/\/+$/, '');
+      if (trimmedPath === `/${bucket}`) {
+        parsed.pathname = '/';
+      } else {
+        parsed.pathname = trimmedPath || '/';
+      }
+      endpoint = parsed.toString().replace(/\/$/, '');
+    } catch {
+      console.error('Invalid S3_ENDPOINT URL; falling back to local storage.');
+      return null;
+    }
+  }
+
+  const client = new S3Client({
+    region,
+    endpoint,
+    forcePathStyle: true,
+    credentials: {
+      accessKeyId,
+      secretAccessKey,
+    },
+  });
+
+  return { client, bucket };
+}
+
+const s3Storage = createS3Storage();
+
+function resolveS3BlobKey(blobName: string): string {
+  if (!/^[a-f0-9-]+$/i.test(blobName)) {
+    throw new Error('Invalid blob reference');
+  }
+  return `voute/blobs/${blobName}`;
+}
+
+async function streamToUtf8(body: unknown): Promise<string> {
+  if (!body) return '';
+  if (typeof (body as { transformToString?: (enc: string) => Promise<string> }).transformToString === 'function') {
+    return (body as { transformToString: (enc: string) => Promise<string> }).transformToString('utf-8');
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of body as AsyncIterable<Buffer | Uint8Array | string>) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf-8') : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString('utf-8');
+}
+
+function parseStorePayload(raw: string): VaultStore {
   try {
-    const raw = fs.readFileSync(DB_PATH, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<VaultStore>;
     return {
       files: Array.isArray(parsed.files) ? parsed.files : [],
@@ -89,6 +168,18 @@ function loadStore(): VaultStore {
           ? parsed.ownerSettings
           : {},
     };
+  } catch {
+    return { files: [], shares: [], ownerSettings: {} };
+  }
+}
+
+function loadStore(): VaultStore {
+  if (!fs.existsSync(DB_PATH)) {
+    return { files: [], shares: [], ownerSettings: {} };
+  }
+  try {
+    const raw = fs.readFileSync(DB_PATH, 'utf-8');
+    return parseStorePayload(raw);
   } catch {
     return { files: [], shares: [], ownerSettings: {} };
   }
@@ -105,14 +196,59 @@ function isAntiCaptureEnabled(ownerUid: string): boolean {
 let store: VaultStore = loadStore();
 let writeChain: Promise<void> = Promise.resolve();
 
+async function initStore(): Promise<void> {
+  if (!s3Storage) return;
+  try {
+    const res = await s3Storage.client.send(
+      new GetObjectCommand({
+        Bucket: s3Storage.bucket,
+        Key: S3_STORE_KEY,
+      }),
+    );
+    const raw = await streamToUtf8(res.Body);
+    if (raw.trim()) {
+      store = parseStorePayload(raw);
+      const tmpPath = `${DB_PATH}.${crypto.randomUUID()}.tmp`;
+      await fs.promises.writeFile(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
+      await fs.promises.rename(tmpPath, DB_PATH);
+    }
+  } catch (err) {
+    const errName = err instanceof Error ? err.name : '';
+    const httpStatus = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+    if (errName === 'NoSuchKey' || httpStatus === 404) {
+      try {
+        await persistStore();
+      } catch {
+        console.error('Failed to initialize remote vault store in S3; server continuing with local store.');
+      }
+      return;
+    }
+    console.error('Failed to load remote vault store from S3; using current store state.');
+  }
+}
+
 function persistStore(): Promise<void> {
   const snapshot = JSON.stringify(store, null, 2);
-  writeChain = writeChain.then(async () => {
-    const tmpPath = `${DB_PATH}.${crypto.randomUUID()}.tmp`;
-    await fs.promises.writeFile(tmpPath, snapshot, 'utf-8');
-    await fs.promises.rename(tmpPath, DB_PATH);
-  });
-  return writeChain;
+  const nextWrite = writeChain
+    .catch(() => {})
+    .then(async () => {
+      const tmpPath = `${DB_PATH}.${crypto.randomUUID()}.tmp`;
+      await fs.promises.writeFile(tmpPath, snapshot, 'utf-8');
+      await fs.promises.rename(tmpPath, DB_PATH);
+
+      if (s3Storage) {
+        await s3Storage.client.send(
+          new PutObjectCommand({
+            Bucket: s3Storage.bucket,
+            Key: S3_STORE_KEY,
+            Body: snapshot,
+            ContentType: 'application/json; charset=utf-8',
+          }),
+        );
+      }
+    });
+  writeChain = nextWrite;
+  return nextWrite;
 }
 
 const INLINE_SAFE_MIME_TYPES = new Set([
@@ -358,28 +494,12 @@ async function requireFirebaseAuth(
   }
 }
 
-function sendFileStream(
-  req: Request,
+function applyResponseHeaders(
   res: Response,
   file: StoredFileRecord,
   forceDownload: boolean,
-  inlineTextMode = false,
+  inlineTextMode: boolean,
 ): void {
-  let blobPath: string;
-  try {
-    blobPath = resolveBlobPath(file.blobName);
-  } catch {
-    res.status(404).json({ error: 'Fichier introuvable.' });
-    return;
-  }
-
-  if (!fs.existsSync(blobPath)) {
-    res.status(404).json({ error: 'Contenu introuvable sur le disque.' });
-    return;
-  }
-
-  const stat = fs.statSync(blobPath);
-  const total = stat.size;
   const previewKind = getPreviewKind(file.originalName, file.mimeType);
   const safeInline =
     !forceDownload && INLINE_SAFE_MIME_TYPES.has(file.mimeType.toLowerCase());
@@ -405,8 +525,100 @@ function sendFileStream(
     );
     res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}`);
   }
+}
 
+async function sendFileStream(
+  req: Request,
+  res: Response,
+  file: StoredFileRecord,
+  forceDownload: boolean,
+  inlineTextMode = false,
+): Promise<void> {
   const rangeHeader = req.headers.range;
+  let validRange: string | undefined;
+  if (rangeHeader) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (!match || (!match[1] && !match[2])) {
+      res.status(416).end();
+      return;
+    }
+    validRange = `bytes=${match[1]}-${match[2]}`;
+  }
+
+  if (s3Storage) {
+    let s3Key: string;
+    try {
+      s3Key = resolveS3BlobKey(file.blobName);
+    } catch {
+      res.status(404).json({ error: 'Fichier introuvable.' });
+      return;
+    }
+
+    try {
+      const s3Res = await s3Storage.client.send(
+        new GetObjectCommand({
+          Bucket: s3Storage.bucket,
+          Key: s3Key,
+          Range: validRange,
+        }),
+      );
+
+      if (s3Res.Body) {
+        applyResponseHeaders(res, file, forceDownload, inlineTextMode);
+        if (s3Res.ContentRange) {
+          res.status(206);
+          res.setHeader('Content-Range', s3Res.ContentRange);
+        }
+        if (typeof s3Res.ContentLength === 'number') {
+          res.setHeader('Content-Length', String(s3Res.ContentLength));
+        }
+
+        const nodeStream =
+          s3Res.Body instanceof Readable
+            ? s3Res.Body
+            : Readable.fromWeb(s3Res.Body as never);
+        nodeStream.on('error', () => {
+          if (!res.headersSent) {
+            res.status(500).json({ error: 'Erreur de lecture du fichier.' });
+          } else {
+            res.end();
+          }
+        });
+        nodeStream.pipe(res);
+        return;
+      }
+    } catch (err) {
+      const errName = err instanceof Error ? err.name : '';
+      const httpStatus = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+      if (httpStatus === 416 || errName === 'InvalidRange') {
+        res.status(416).end();
+        return;
+      }
+      if (errName !== 'NoSuchKey' && httpStatus !== 404) {
+        res.status(502).json({ error: 'Stockage cloud temporairement indisponible.' });
+        return;
+      }
+      // Fall through to local disk fallback if blob exists locally
+    }
+  }
+
+  let blobPath: string;
+  try {
+    blobPath = resolveBlobPath(file.blobName);
+  } catch {
+    res.status(404).json({ error: 'Fichier introuvable.' });
+    return;
+  }
+
+  if (!fs.existsSync(blobPath)) {
+    res.status(404).json({ error: 'Contenu introuvable sur le disque.' });
+    return;
+  }
+
+  const stat = fs.statSync(blobPath);
+  const total = stat.size;
+  applyResponseHeaders(res, file, forceDownload, inlineTextMode);
+
   if (rangeHeader && total > 0) {
     const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
     if (!match) {
@@ -458,6 +670,7 @@ function validateSecretInput(lockType: LockType, secret: unknown): string | null
 }
 
 async function startServer() {
+  await initStore();
   const app = express();
   const httpServer = http.createServer(app);
   app.set('trust proxy', 1);
@@ -465,7 +678,7 @@ async function startServer() {
 
   // Health check
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({ ok: true, storage: s3Storage ? 's3' : 'local' });
   });
 
   // =========================================================================
@@ -474,6 +687,7 @@ async function startServer() {
 
   app.get('/api/vault/settings', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
     const uid = req.authUid!;
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.json({
       allowDownloads: isDownloadsAllowed(uid),
       antiCapture: isAntiCaptureEnabled(uid),
@@ -504,11 +718,28 @@ async function startServer() {
       ? (req.body.antiCapture as boolean)
       : isAntiCaptureEnabled(uid);
 
+    const prevSettings = store.ownerSettings[uid]
+      ? { ...store.ownerSettings[uid] }
+      : undefined;
+
     store.ownerSettings[uid] = {
       allowDownloads: nextAllowDownloads,
       antiCapture: nextAntiCapture,
     };
-    await persistStore();
+    try {
+      await persistStore();
+    } catch {
+      if (prevSettings) {
+        store.ownerSettings[uid] = prevSettings;
+      } else {
+        delete store.ownerSettings[uid];
+      }
+      res.status(502).json({
+        error: 'Erreur lors de l’enregistrement des réglages sur le stockage.',
+      });
+      return;
+    }
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.json({
       allowDownloads: nextAllowDownloads,
       antiCapture: nextAntiCapture,
@@ -540,6 +771,7 @@ async function startServer() {
         }),
       }));
 
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.json({
       files: ownerFiles,
       allowDownloads: isDownloadsAllowed(uid),
@@ -572,25 +804,67 @@ async function startServer() {
       const nowMs = Date.now();
       const created: StoredFileRecord[] = [];
 
-      for (const item of uploaded) {
-        const originalName = sanitizeFileName(decodeUploadedFilename(item.originalname));
-        const mimeType = item.mimetype || 'application/octet-stream';
-        const record: StoredFileRecord = {
-          id: crypto.randomUUID(),
-          ownerUid: uid,
-          originalName,
-          mimeType,
-          size: item.size,
-          category: categorizeFile(originalName, mimeType),
-          folder,
-          blobName: path.basename(item.filename),
-          createdAt: nowIso,
-        };
-        store.files.push(record);
-        created.push(record);
-      }
+      try {
+        for (const item of uploaded) {
+          const originalName = sanitizeFileName(decodeUploadedFilename(item.originalname));
+          const mimeType = item.mimetype || 'application/octet-stream';
+          const blobName = path.basename(item.filename);
 
-      await persistStore();
+          if (s3Storage) {
+            await s3Storage.client.send(
+              new PutObjectCommand({
+                Bucket: s3Storage.bucket,
+                Key: resolveS3BlobKey(blobName),
+                Body: fs.createReadStream(item.path),
+                ContentType: mimeType,
+                ContentLength: item.size,
+              }),
+            );
+          }
+
+          const record: StoredFileRecord = {
+            id: crypto.randomUUID(),
+            ownerUid: uid,
+            originalName,
+            mimeType,
+            size: item.size,
+            category: categorizeFile(originalName, mimeType),
+            folder,
+            blobName,
+            createdAt: nowIso,
+          };
+          store.files.push(record);
+          created.push(record);
+        }
+
+        await persistStore();
+      } catch {
+        // Roll back any records pushed during failed batch
+        for (const r of created) {
+          const idx = store.files.findIndex((f) => f.id === r.id);
+          if (idx !== -1) store.files.splice(idx, 1);
+          if (s3Storage) {
+            void s3Storage.client
+              .send(
+                new DeleteObjectCommand({
+                  Bucket: s3Storage.bucket,
+                  Key: resolveS3BlobKey(r.blobName),
+                }),
+              )
+              .catch(() => {});
+          }
+        }
+        res.status(502).json({
+          error: 'Erreur lors de l’enregistrement sur le stockage cloud.',
+        });
+        return;
+      } finally {
+        if (s3Storage) {
+          for (const item of uploaded) {
+            await fs.promises.unlink(item.path).catch(() => {});
+          }
+        }
+      }
 
       res.status(201).json({
         files: created.map((f) => ({
@@ -623,6 +897,9 @@ async function startServer() {
       return;
     }
 
+    const prevName = file.originalName;
+    const prevFolder = file.folder;
+
     if (typeof req.body?.originalName === 'string' && req.body.originalName.trim()) {
       file.originalName = sanitizeFileName(req.body.originalName);
     }
@@ -630,7 +907,17 @@ async function startServer() {
       file.folder = sanitizeFolderName(req.body.folder);
     }
 
-    await persistStore();
+    try {
+      await persistStore();
+    } catch {
+      file.originalName = prevName;
+      file.folder = prevFolder;
+      res.status(502).json({
+        error: 'Impossible d’enregistrer la modification sur le stockage.',
+      });
+      return;
+    }
+
     res.json({
       file: {
         id: file.id,
@@ -656,13 +943,39 @@ async function startServer() {
     }
 
     const [removed] = store.files.splice(index, 1);
+    const affectedShares: Array<{ share: StoredShareRecord; prevFileIds: string[] }> = [];
     for (const share of store.shares) {
-      if (share.ownerUid === uid) {
+      if (share.ownerUid === uid && share.fileIds.includes(removed.id)) {
+        affectedShares.push({ share, prevFileIds: [...share.fileIds] });
         share.fileIds = share.fileIds.filter((id) => id !== removed.id);
       }
     }
 
-    await persistStore();
+    try {
+      await persistStore();
+    } catch {
+      store.files.splice(Math.min(index, store.files.length), 0, removed);
+      for (const entry of affectedShares) {
+        entry.share.fileIds = entry.prevFileIds;
+      }
+      res.status(502).json({
+        error: 'Impossible d’enregistrer la suppression sur le stockage.',
+      });
+      return;
+    }
+
+    if (s3Storage) {
+      try {
+        await s3Storage.client.send(
+          new DeleteObjectCommand({
+            Bucket: s3Storage.bucket,
+            Key: resolveS3BlobKey(removed.blobName),
+          }),
+        );
+      } catch {
+        // Ignore cleanup error if already missing
+      }
+    }
 
     try {
       const blobPath = resolveBlobPath(removed.blobName);
@@ -716,12 +1029,13 @@ async function startServer() {
       return;
     }
     const inlineTextMode = req.query.inline === 'text';
-    sendFileStream(req, res, file, forceDownload, inlineTextMode);
+    await sendFileStream(req, res, file, forceDownload, inlineTextMode);
   });
 
   // Share link management (Owner)
   app.get('/api/vault/shares', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
     const uid = req.authUid!;
+    const ownerFilesCount = store.files.filter((f) => f.ownerUid === uid).length;
     const shares = store.shares
       .filter((s) => s.ownerUid === uid)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
@@ -732,6 +1046,7 @@ async function startServer() {
         ownerName: s.ownerName,
         title: s.title,
         fileIds: s.fileIds,
+        fileCount: ownerFilesCount,
         lockType: s.lockType,
         isActive: s.isActive,
         expiresAt: s.expiresAt,
@@ -739,16 +1054,16 @@ async function startServer() {
         lastAccessAt: s.lastAccessAt,
         createdAt: s.createdAt,
       }));
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.json({ shares });
   });
 
   app.post('/api/vault/shares', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
     const uid = req.authUid!;
     const titleRaw = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
-    const title = titleRaw.slice(0, 80) || 'Espace partagé';
+    const title = titleRaw.slice(0, 80) || 'Mon espace personnel';
     const lockType: LockType = req.body?.lockType === 'password' ? 'password' : 'pin';
     const secretRaw = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
-    const fileIdsRaw: unknown[] = Array.isArray(req.body?.fileIds) ? req.body.fileIds : [];
     const ownerNameRaw =
       typeof req.body?.ownerName === 'string' && req.body.ownerName.trim()
         ? req.body.ownerName.trim().slice(0, 80)
@@ -757,22 +1072,6 @@ async function startServer() {
     const secretErr = validateSecretInput(lockType, secretRaw);
     if (secretErr) {
       res.status(400).json({ error: secretErr });
-      return;
-    }
-
-    const ownedFileIdSet = new Set(
-      store.files.filter((f) => f.ownerUid === uid).map((f) => f.id),
-    );
-    const validFileIds: string[] = Array.from(
-      new Set<string>(
-        fileIdsRaw.filter(
-          (id: unknown): id is string => typeof id === 'string' && ownedFileIdSet.has(id),
-        ),
-      ),
-    ).slice(0, 200);
-
-    if (validFileIds.length === 0) {
-      res.status(400).json({ error: 'Sélectionnez au moins un fichier valide à partager.' });
       return;
     }
 
@@ -790,7 +1089,7 @@ async function startServer() {
       ownerUid: uid,
       ownerName: ownerNameRaw,
       title,
-      fileIds: validFileIds,
+      fileIds: [],
       lockType,
       secretSalt: salt,
       secretHash: hash,
@@ -803,8 +1102,18 @@ async function startServer() {
     };
 
     store.shares.push(share);
-    await persistStore();
+    try {
+      await persistStore();
+    } catch {
+      const pushedIdx = store.shares.findIndex((s) => s.id === share.id);
+      if (pushedIdx !== -1) store.shares.splice(pushedIdx, 1);
+      res.status(502).json({
+        error: 'Impossible d’enregistrer le lien de partage sur le stockage.',
+      });
+      return;
+    }
 
+    const ownerFilesCount = store.files.filter((f) => f.ownerUid === uid).length;
     res.status(201).json({
       share: {
         id: share.id,
@@ -813,6 +1122,7 @@ async function startServer() {
         ownerName: share.ownerName,
         title: share.title,
         fileIds: share.fileIds,
+        fileCount: ownerFilesCount,
         lockType: share.lockType,
         isActive: share.isActive,
         expiresAt: share.expiresAt,
@@ -831,31 +1141,17 @@ async function startServer() {
       return;
     }
 
+    const snapshot: StoredShareRecord = {
+      ...share,
+      fileIds: [...share.fileIds],
+    };
+
     if (typeof req.body?.isActive === 'boolean') {
       share.isActive = req.body.isActive;
     }
 
     if (typeof req.body?.title === 'string' && req.body.title.trim()) {
       share.title = req.body.title.trim().slice(0, 80);
-    }
-
-    if (Array.isArray(req.body?.fileIds)) {
-      const ownedFileIdSet = new Set(
-        store.files.filter((f) => f.ownerUid === uid).map((f) => f.id),
-      );
-      const rawIds: unknown[] = req.body.fileIds;
-      const nextIds: string[] = Array.from(
-        new Set<string>(
-          rawIds.filter(
-            (id: unknown): id is string => typeof id === 'string' && ownedFileIdSet.has(id),
-          ),
-        ),
-      ).slice(0, 200);
-      if (nextIds.length === 0) {
-        res.status(400).json({ error: 'Le partage doit contenir au moins un fichier.' });
-        return;
-      }
-      share.fileIds = nextIds;
     }
 
     if (typeof req.body?.secret === 'string' && req.body.secret.trim()) {
@@ -865,6 +1161,7 @@ async function startServer() {
           : share.lockType;
       const errMsg = validateSecretInput(nextLockType, req.body.secret);
       if (errMsg) {
+        Object.assign(share, snapshot);
         res.status(400).json({ error: errMsg });
         return;
       }
@@ -875,7 +1172,17 @@ async function startServer() {
       share.secretVersion += 1;
     }
 
-    await persistStore();
+    try {
+      await persistStore();
+    } catch {
+      Object.assign(share, snapshot);
+      res.status(502).json({
+        error: 'Impossible d’enregistrer la mise à jour du partage sur le stockage.',
+      });
+      return;
+    }
+
+    const ownerFilesCount = store.files.filter((f) => f.ownerUid === uid).length;
     res.json({
       share: {
         id: share.id,
@@ -884,6 +1191,7 @@ async function startServer() {
         ownerName: share.ownerName,
         title: share.title,
         fileIds: share.fileIds,
+        fileCount: ownerFilesCount,
         lockType: share.lockType,
         isActive: share.isActive,
         expiresAt: share.expiresAt,
@@ -901,8 +1209,16 @@ async function startServer() {
       res.status(404).json({ error: 'Lien de partage introuvable.' });
       return;
     }
-    store.shares.splice(idx, 1);
-    await persistStore();
+    const [removed] = store.shares.splice(idx, 1);
+    try {
+      await persistStore();
+    } catch {
+      store.shares.splice(Math.min(idx, store.shares.length), 0, removed);
+      res.status(502).json({
+        error: 'Impossible d’enregistrer la suppression du lien sur le stockage.',
+      });
+      return;
+    }
     res.json({ deleted: true });
   });
 
@@ -913,6 +1229,7 @@ async function startServer() {
   app.get('/api/share/:slug/info', (req, res) => {
     const slug = req.params.slug;
     const share = store.shares.find((s) => s.slug === slug);
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     if (!share) {
       res.status(404).json({ exists: false, error: 'Lien introuvable ou supprimé.' });
       return;
@@ -920,7 +1237,7 @@ async function startServer() {
 
     const isExpired = Boolean(share.expiresAt && Date.now() > Date.parse(share.expiresAt));
     const activeFilesCount = store.files.filter(
-      (f) => f.ownerUid === share.ownerUid && share.fileIds.includes(f.id),
+      (f) => f.ownerUid === share.ownerUid,
     ).length;
 
     res.json({
@@ -995,7 +1312,9 @@ async function startServer() {
     failedVerifyAttempts.delete(clientKey);
     share.accessCount += 1;
     share.lastAccessAt = new Date(now).toISOString();
-    await persistStore();
+    await persistStore().catch(() => {
+      console.error('Failed to persist share access counter.');
+    });
 
     const exp = now + 2 * 60 * 60 * 1000; // 2-hour unlocked session in memory
     const accessToken = signToken({
@@ -1013,6 +1332,7 @@ async function startServer() {
   });
 
   app.get('/api/share/:slug/files', (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     const slug = req.params.slug;
     const header = req.headers.authorization;
     const token = header?.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
@@ -1036,7 +1356,7 @@ async function startServer() {
 
     const now = Date.now();
     const sharedFiles = store.files
-      .filter((f) => f.ownerUid === share.ownerUid && share.fileIds.includes(f.id))
+      .filter((f) => f.ownerUid === share.ownerUid)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .map((f) => ({
         id: f.id,
@@ -1067,7 +1387,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/share/:slug/media/:fileId', (req, res) => {
+  app.get('/api/share/:slug/media/:fileId', async (req, res) => {
     const { slug, fileId } = req.params;
     const mt = typeof req.query.mt === 'string' ? req.query.mt : '';
     const header = req.headers.authorization;
@@ -1100,8 +1420,7 @@ async function startServer() {
       !share ||
       !share.isActive ||
       share.secretVersion !== authorizedVersion ||
-      (share.expiresAt && Date.now() > Date.parse(share.expiresAt)) ||
-      !share.fileIds.includes(fileId)
+      (share.expiresAt && Date.now() > Date.parse(share.expiresAt))
     ) {
       res.status(403).json({ error: 'Accès révoqué ou expiré.' });
       return;
@@ -1121,12 +1440,16 @@ async function startServer() {
       return;
     }
     const inlineTextMode = req.query.inline === 'text';
-    sendFileStream(req, res, file, forceDownload, inlineTextMode);
+    await sendFileStream(req, res, file, forceDownload, inlineTextMode);
   });
 
   // =========================================================================
   // VITE / STATIC SPA SERVING
   // =========================================================================
+
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'Route API introuvable.' });
+  });
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -1141,15 +1464,30 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    const indexHtmlPath = path.resolve(distDir, 'index.html');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
+      if (!fs.existsSync(indexHtmlPath)) {
+        res
+          .status(503)
+          .type('text/plain; charset=utf-8')
+          .send('Application en cours de compilation ou build manquant (npm run build).');
+        return;
+      }
+      res.sendFile(indexHtmlPath);
     });
   }
 
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('Unhandled server error:', err instanceof Error ? err.message : 'unknown');
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Erreur interne du serveur.' });
+    }
+  });
+
   const PORT = Number(process.env.PORT || 3000);
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Voûte server running on http://0.0.0.0:${PORT}`);
+    console.log(`Voûte server running on http://0.0.0.0:${PORT} (storage: ${s3Storage ? 's3' : 'local'})`);
   });
 }
 
