@@ -127,6 +127,9 @@ function createS3Storage(): S3StorageConfig | null {
     region,
     endpoint,
     forcePathStyle: true,
+    // Disable aws-chunked + CRC32 trailer checksums (SDK v3 default) for Backblaze B2 / S3-compatible providers
+    requestChecksumCalculation: 'WHEN_REQUIRED',
+    responseChecksumValidation: 'WHEN_REQUIRED',
     credentials: {
       accessKeyId,
       secretAccessKey,
@@ -137,6 +140,44 @@ function createS3Storage(): S3StorageConfig | null {
 }
 
 const s3Storage = createS3Storage();
+
+function getS3ErrorMeta(err: unknown): {
+  name: string;
+  code: string;
+  httpStatusCode?: number;
+} {
+  const e = err as {
+    name?: string;
+    Code?: string;
+    code?: string;
+    $metadata?: { httpStatusCode?: number };
+  };
+  return {
+    name: typeof e?.name === 'string' ? e.name : 'UnknownError',
+    code:
+      typeof e?.Code === 'string'
+        ? e.Code
+        : typeof e?.code === 'string'
+          ? e.code
+          : '',
+    httpStatusCode: e?.$metadata?.httpStatusCode,
+  };
+}
+
+function getFriendlyS3WriteError(err: unknown): string {
+  const { name, code, httpStatusCode } = getS3ErrorMeta(err);
+  const tag = `${name} ${code}`;
+  if (
+    httpStatusCode === 403 ||
+    /AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|Unauthorized/i.test(tag)
+  ) {
+    return 'Accès refusé par le stockage cloud (vérifiez la clé Backblaze et ses droits d’écriture).';
+  }
+  if (/NoSuchBucket/i.test(tag)) {
+    return 'Bucket de stockage cloud introuvable (vérifiez S3_BUCKET et S3_ENDPOINT).';
+  }
+  return 'Erreur lors de l’enregistrement sur le stockage cloud.';
+}
 
 function resolveS3BlobKey(blobName: string): string {
   if (!/^[a-f0-9-]+$/i.test(blobName)) {
@@ -213,17 +254,22 @@ async function initStore(): Promise<void> {
       await fs.promises.rename(tmpPath, DB_PATH);
     }
   } catch (err) {
-    const errName = err instanceof Error ? err.name : '';
-    const httpStatus = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
-    if (errName === 'NoSuchKey' || httpStatus === 404) {
+    const meta = getS3ErrorMeta(err);
+    if (meta.name === 'NoSuchKey' || meta.httpStatusCode === 404) {
       try {
         await persistStore();
-      } catch {
-        console.error('Failed to initialize remote vault store in S3; server continuing with local store.');
+      } catch (persistErr) {
+        console.error(
+          'Failed to initialize remote vault store in S3; server continuing with local store.',
+          getS3ErrorMeta(persistErr),
+        );
       }
       return;
     }
-    console.error('Failed to load remote vault store from S3; using current store state.');
+    console.error(
+      'Failed to load remote vault store from S3; using current store state.',
+      meta,
+    );
   }
 }
 
@@ -838,7 +884,8 @@ async function startServer() {
         }
 
         await persistStore();
-      } catch {
+      } catch (err) {
+        console.error('S3 upload/persist failed:', getS3ErrorMeta(err));
         // Roll back any records pushed during failed batch
         for (const r of created) {
           const idx = store.files.findIndex((f) => f.id === r.id);
@@ -855,7 +902,7 @@ async function startServer() {
           }
         }
         res.status(502).json({
-          error: 'Erreur lors de l’enregistrement sur le stockage cloud.',
+          error: getFriendlyS3WriteError(err),
         });
         return;
       } finally {
