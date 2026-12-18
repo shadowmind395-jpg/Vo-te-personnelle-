@@ -21,13 +21,26 @@ import type { LockType, VaultProfile } from './types';
 
 const isNewApp = getApps().length === 0;
 const app = isNewApp ? initializeApp(firebaseConfig) : getApp();
-export const db = isNewApp
-  ? initializeFirestore(
-      app,
-      { experimentalAutoDetectLongPolling: true },
-      firebaseConfig.firestoreDatabaseId,
-    )
-  : getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+function createFirestoreInstance() {
+  if (typeof window !== 'undefined') {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          experimentalForceLongPolling: true,
+          experimentalLongPollingOptions: { timeoutSeconds: 20 },
+        },
+        firebaseConfig.firestoreDatabaseId,
+      );
+    } catch {
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
+  }
+  return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+}
+
+export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 
 const googleProvider = new GoogleAuthProvider();
@@ -85,7 +98,16 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+function isPublicShareRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (/^\/s\/[A-Za-z0-9_-]+\/?$/.test(window.location.pathname)) return true;
+  const shareParam = new URLSearchParams(window.location.search).get('share');
+  return Boolean(shareParam && /^[A-Za-z0-9_-]+$/.test(shareParam));
+}
+
 async function testConnection() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (isPublicShareRoute()) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
