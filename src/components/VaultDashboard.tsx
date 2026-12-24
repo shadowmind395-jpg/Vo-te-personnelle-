@@ -201,41 +201,129 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     if (!fileList || fileList.length === 0) return;
     setUploading(true);
     setErrorMsg(null);
-    const count = fileList.length;
-    setUploadProgress(`Envoi de ${count} fichier${count > 1 ? 's' : ''}...`);
+    const items = Array.from(fileList);
+    const total = items.length;
+    const targetFolder =
+      uploadFolder === '__custom__'
+        ? customFolder.trim() || 'Général'
+        : uploadFolder;
+
+    const uploadSingle = (
+      file: File,
+      token: string,
+      index: number,
+    ): Promise<{ ok: true; files: VaultFile[] } | { ok: false; error: string }> =>
+      new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+        const formData = new FormData();
+        formData.append('folder', targetFolder);
+        formData.append('files', file);
+
+        const labelPrefix = total > 1 ? `(${index + 1}/${total}) ` : '';
+        setUploadProgress(`${labelPrefix}Préparation de ${file.name}...`);
+
+        xhr.open('POST', '/api/vault/files', true);
+        xhr.timeout = 5 * 60 * 1000;
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable && evt.total > 0) {
+            const pct = Math.min(99, Math.round((evt.loaded / evt.total) * 100));
+            setUploadProgress(`${labelPrefix}Envoi de ${file.name} (${pct}%)...`);
+          }
+        };
+        xhr.upload.onload = () => {
+          setUploadProgress(`${labelPrefix}Enregistrement dans le stockage cloud...`);
+        };
+
+        xhr.onload = () => {
+          let parsed: { error?: string; files?: VaultFile[] } | null = null;
+          try {
+            parsed = JSON.parse(xhr.responseText || '{}') as {
+              error?: string;
+              files?: VaultFile[];
+            };
+          } catch {
+            parsed = null;
+          }
+
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve({
+              ok: true,
+              files: Array.isArray(parsed?.files) ? parsed.files : [],
+            });
+            return;
+          }
+
+          if (parsed?.error) {
+            resolve({ ok: false, error: parsed.error });
+            return;
+          }
+          if (xhr.status === 413) {
+            resolve({
+              ok: false,
+              error: `Fichier trop volumineux pour le serveur (HTTP 413) : ${file.name}.`,
+            });
+            return;
+          }
+          if (xhr.status === 502 || xhr.status === 504 || xhr.status === 503) {
+            resolve({
+              ok: false,
+              error: `Le serveur ou le stockage cloud n’a pas répondu à temps (HTTP ${xhr.status}). Réessayez.`,
+            });
+            return;
+          }
+          resolve({
+            ok: false,
+            error: `Erreur lors de l’envoi de ${file.name} (HTTP ${xhr.status}).`,
+          });
+        };
+
+        xhr.ontimeout = () => {
+          resolve({
+            ok: false,
+            error: `Délai dépassé pendant l’envoi de ${file.name}. Vérifiez votre connexion et réessayez.`,
+          });
+        };
+
+        xhr.onerror = () => {
+          resolve({
+            ok: false,
+            error:
+              'La connexion a été interrompue pendant le transfert (vérifiez votre réseau ou essayez un fichier plus léger).',
+          });
+        };
+
+        xhr.send(formData);
+      });
 
     try {
-      const token = await getIdToken();
-      const formData = new FormData();
-      const targetFolder =
-        uploadFolder === '__custom__'
-          ? customFolder.trim() || 'Général'
-          : uploadFolder;
-      formData.append('folder', targetFolder);
-      Array.from(fileList).forEach((file) => {
-        formData.append('files', file);
-      });
+      let uploadedAny = false;
+      const errors: string[] = [];
 
-      const res = await fetch('/api/vault/files', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        body: formData,
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setErrorMsg(data.error || 'Erreur lors de l’envoi des fichiers.');
-        return;
+      for (let i = 0; i < items.length; i++) {
+        const token = await getIdToken();
+        const result = await uploadSingle(items[i], token, i);
+        if (result.ok) {
+          uploadedAny = true;
+          if (result.files.length > 0) {
+            setFiles((prev) => [...result.files, ...prev]);
+          }
+        } else {
+          errors.push(result.error);
+        }
       }
 
-      if (Array.isArray(data.files)) {
-        setFiles((prev) => [...data.files, ...prev]);
+      if (errors.length > 0) {
+        setErrorMsg(errors[0]);
       }
-      if (uploadFolder === '__custom__' && customFolder.trim()) {
+
+      if (uploadedAny && uploadFolder === '__custom__' && customFolder.trim()) {
         setUploadFolder(customFolder.trim());
         setCustomFolder('');
       }
     } catch {
-      setErrorMsg('Erreur réseau lors du transfert.');
+      setErrorMsg('Erreur lors de la préparation de l’envoi. Réessayez.');
     } finally {
       setUploading(false);
       setUploadProgress(null);

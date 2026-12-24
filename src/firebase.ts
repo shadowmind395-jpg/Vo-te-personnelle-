@@ -89,6 +89,7 @@ const FIRESTORE_DOC_BASE = `https://firestore.googleapis.com/v1/projects/${fireb
 const FIRESTORE_DOC_PREFIX = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
 
 function isTransientConnectivityError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
   const code =
     typeof err === 'object' && err !== null && 'code' in err
       ? String((err as { code?: unknown }).code || '')
@@ -96,8 +97,69 @@ function isTransientConnectivityError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err || '');
   return (
     code === 'unavailable' ||
-    /the client is offline|unavailable|network|failed to fetch|could not reach/i.test(message)
+    /the client is offline|unavailable|network|failed to fetch|load failed|could not reach|aborted/i.test(
+      message,
+    )
   );
+}
+
+const PROFILE_CACHE_PREFIX = 'voute_profile_cache_';
+
+function cacheVaultProfile(profile: VaultProfile): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(
+      `${PROFILE_CACHE_PREFIX}${profile.ownerUid}`,
+      JSON.stringify({
+        ownerUid: profile.ownerUid,
+        vaultName: profile.vaultName,
+        displayName: profile.displayName,
+        defaultLockType: profile.defaultLockType,
+        allowDownloads: profile.allowDownloads,
+        antiCapture: profile.antiCapture,
+      }),
+    );
+  } catch {
+    // Ignore storage quota/privacy-mode errors
+  }
+}
+
+function readCachedVaultProfile(uid: string): VaultProfile | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(`${PROFILE_CACHE_PREFIX}${uid}`);
+    if (!raw) return null;
+    const data = JSON.parse(raw) as Partial<VaultProfile>;
+    if (!data || data.ownerUid !== uid) return null;
+    return {
+      ownerUid: uid,
+      vaultName: String(data.vaultName || 'Mon Cloud Personnel').slice(0, 80),
+      displayName: String(data.displayName || 'Mon espace').slice(0, 80),
+      defaultLockType: data.defaultLockType === 'password' ? 'password' : 'pin',
+      allowDownloads: data.allowDownloads !== false,
+      antiCapture: data.antiCapture !== false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWithRetry(url: string, init: RequestInit, retries = 2): Promise<Response> {
+  const delays = [350, 900];
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries && isTransientConnectivityError(err)) {
+        await new Promise((resolve) => setTimeout(resolve, delays[attempt] ?? 900));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
 }
 
 function readRestString(
@@ -114,10 +176,13 @@ async function restGetVaultProfile(
   defaultDisplay: string,
 ): Promise<VaultProfile | null> {
   const idToken = await user.getIdToken();
-  const res = await fetch(`${FIRESTORE_DOC_BASE}/vaultProfiles/${encodeURIComponent(user.uid)}`, {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
+  const res = await fetchWithRetry(
+    `${FIRESTORE_DOC_BASE}/vaultProfiles/${encodeURIComponent(user.uid)}`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${idToken}` },
+    },
+  );
   if (res.status === 404) return null;
   if (!res.ok) {
     const body = await res.json().catch(() => null);
@@ -142,7 +207,7 @@ async function restGetVaultProfile(
 
 async function restCreateVaultProfile(user: User, profile: VaultProfile): Promise<void> {
   const idToken = await user.getIdToken();
-  const res = await fetch(`${FIRESTORE_DOC_BASE}:commit`, {
+  const res = await fetchWithRetry(`${FIRESTORE_DOC_BASE}:commit`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${idToken}`,
@@ -192,7 +257,7 @@ async function restUpdateVaultProfile(
   },
 ): Promise<void> {
   const idToken = await user.getIdToken();
-  const res = await fetch(`${FIRESTORE_DOC_BASE}:commit`, {
+  const res = await fetchWithRetry(`${FIRESTORE_DOC_BASE}:commit`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${idToken}`,
@@ -237,15 +302,16 @@ async function restUpdateVaultProfile(
   }
 }
 
-async function probeFirestoreRestReachable(): Promise<boolean> {
+async function probeFirestoreRestReachable(): Promise<'ok' | 'bad_config' | 'network_error'> {
   try {
     const res = await fetch(
       `${FIRESTORE_DOC_BASE}/test/connection?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
       { method: 'GET' },
     );
-    return res.status === 200 || res.status === 403;
+    if (res.status === 200 || res.status === 403) return 'ok';
+    return 'bad_config';
   } catch {
-    return false;
+    return 'network_error';
   }
 }
 
@@ -256,8 +322,8 @@ async function testConnection() {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      const restReachable = await probeFirestoreRestReachable();
-      if (!restReachable) {
+      const probe = await probeFirestoreRestReachable();
+      if (probe === 'bad_config') {
         console.error('Please check your Firebase configuration.');
       }
     }
@@ -294,7 +360,7 @@ export async function loadOrCreateVaultProfile(user: User): Promise<VaultProfile
     const snap = await getDoc(ref);
     if (snap.exists()) {
       const data = snap.data();
-      return {
+      const loaded: VaultProfile = {
         ownerUid: String(data.ownerUid || user.uid),
         vaultName: String(data.vaultName || 'Mon Cloud Personnel'),
         displayName: String(data.displayName || defaultDisplay),
@@ -302,6 +368,8 @@ export async function loadOrCreateVaultProfile(user: User): Promise<VaultProfile
         allowDownloads: data.allowDownloads !== false,
         antiCapture: data.antiCapture !== false,
       };
+      cacheVaultProfile(loaded);
+      return loaded;
     }
 
     try {
@@ -310,27 +378,38 @@ export async function loadOrCreateVaultProfile(user: User): Promise<VaultProfile
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      cacheVaultProfile(initialProfile);
+      return initialProfile;
     } catch (writeErr) {
       if (isTransientConnectivityError(writeErr)) {
         try {
           await restCreateVaultProfile(user, initialProfile);
+          cacheVaultProfile(initialProfile);
           return initialProfile;
         } catch (restErr) {
+          if (isTransientConnectivityError(restErr)) {
+            return readCachedVaultProfile(user.uid) || initialProfile;
+          }
           handleFirestoreError(restErr, OperationType.CREATE, docPath);
         }
       }
       handleFirestoreError(writeErr, OperationType.CREATE, docPath);
     }
-
-    return initialProfile;
   } catch (err) {
     if (isTransientConnectivityError(err)) {
       try {
         const existing = await restGetVaultProfile(user, defaultDisplay);
-        if (existing) return existing;
+        if (existing) {
+          cacheVaultProfile(existing);
+          return existing;
+        }
         await restCreateVaultProfile(user, initialProfile);
+        cacheVaultProfile(initialProfile);
         return initialProfile;
       } catch (restErr) {
+        if (isTransientConnectivityError(restErr)) {
+          return readCachedVaultProfile(user.uid) || initialProfile;
+        }
         handleFirestoreError(restErr, OperationType.GET, docPath);
       }
     }
@@ -364,23 +443,24 @@ export async function updateVaultProfile(
     antiCapture: cleanAntiCapture,
   };
 
+  const nextProfile: VaultProfile = {
+    ownerUid: uid,
+    ...sanitized,
+  };
+
   try {
     await updateDoc(ref, {
       ...sanitized,
       updatedAt: serverTimestamp(),
     });
-    return {
-      ownerUid: uid,
-      ...sanitized,
-    };
+    cacheVaultProfile(nextProfile);
+    return nextProfile;
   } catch (err) {
     if (isTransientConnectivityError(err) && auth.currentUser && auth.currentUser.uid === uid) {
       try {
         await restUpdateVaultProfile(auth.currentUser, uid, sanitized);
-        return {
-          ownerUid: uid,
-          ...sanitized,
-        };
+        cacheVaultProfile(nextProfile);
+        return nextProfile;
       } catch (restErr) {
         handleFirestoreError(restErr, OperationType.UPDATE, docPath);
       }

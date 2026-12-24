@@ -7,10 +7,14 @@ import path from 'path';
 import { Readable } from 'stream';
 import multer from 'multer';
 import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   PutObjectCommand,
   S3Client,
+  UploadPartCommand,
 } from '@aws-sdk/client-s3';
 import { fileURLToPath } from 'url';
 import { initializeApp, getApps, getApp } from 'firebase-admin/app';
@@ -92,18 +96,28 @@ interface S3StorageConfig {
 
 function stripOuterQuotes(value: string | undefined): string {
   if (!value) return '';
-  return value.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+  return value
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .replace(/^(['"])(.*)\1$/, '$2')
+    .trim();
 }
 
 function createS3Storage(): S3StorageConfig | null {
   const bucket = stripOuterQuotes(process.env.S3_BUCKET);
-  const accessKeyId = process.env.S3_ACCESS_KEY_ID?.trim();
-  const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY?.trim();
+  const accessKeyId = stripOuterQuotes(process.env.S3_ACCESS_KEY_ID);
+  const secretAccessKey = stripOuterQuotes(process.env.S3_SECRET_ACCESS_KEY);
   const endpointRaw = stripOuterQuotes(process.env.S3_ENDPOINT);
   const region = stripOuterQuotes(process.env.S3_REGION) || 'auto';
 
   if (!bucket || !accessKeyId || !secretAccessKey) {
     return null;
+  }
+
+  if (/^K\d{3}/i.test(accessKeyId) && !/^K\d{3}/i.test(secretAccessKey)) {
+    console.warn(
+      'S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY appear to be swapped (Backblaze keyID starts with digits like 005..., while applicationKey starts with K005...).',
+    );
   }
 
   let endpoint: string | undefined;
@@ -113,7 +127,33 @@ function createS3Storage(): S3StorageConfig | null {
       const normalizedRaw = /^[a-z]+:\/\//i.test(endpointRaw)
         ? endpointRaw
         : `https://${endpointRaw}`;
-      const parsed = new URL(normalizedRaw);
+      let parsed = new URL(normalizedRaw);
+      // Unwrap mobile copy-paste Google redirect links (e.g. https://www.google.com/url?sa=E&q=https%3A%2F%2Fs3...)
+      // strictly for allowlisted S3 provider domains.
+      if (
+        (parsed.hostname === 'www.google.com' || parsed.hostname === 'google.com') &&
+        parsed.pathname === '/url'
+      ) {
+        const target = parsed.searchParams.get('q') || parsed.searchParams.get('url') || '';
+        try {
+          const unwrapped = new URL(target);
+          const allowedHost = /(^|\.)(backblazeb2\.com|r2\.cloudflarestorage\.com|amazonaws\.com)$/i.test(
+            unwrapped.hostname,
+          );
+          if (unwrapped.protocol === 'https:' && allowedHost) {
+            console.warn(
+              `S3_ENDPOINT contained a Google redirect wrapper; using https://${unwrapped.hostname} instead. Please update S3_ENDPOINT in Secrets/Environment.`,
+            );
+            parsed = unwrapped;
+          } else {
+            console.error('S3_ENDPOINT contains a Google redirect wrapper to a disallowed host.');
+            return null;
+          }
+        } catch {
+          console.error('S3_ENDPOINT contains an invalid Google redirect wrapper.');
+          return null;
+        }
+      }
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
         throw new Error('Invalid S3 endpoint protocol');
       }
@@ -194,19 +234,149 @@ function getS3ErrorMeta(err: unknown): {
 function getFriendlyS3WriteError(err: unknown): string {
   const { name, code, httpStatusCode } = getS3ErrorMeta(err);
   const tag = `${name} ${code}`;
+  const safeCode = (code || (name !== 'Error' && name !== 'UnknownError' ? name : '')).replace(
+    /[^A-Za-z0-9_-]/g,
+    '',
+  ).slice(0, 48);
+  const detail = safeCode || (httpStatusCode ? `HTTP ${httpStatusCode}` : '403');
+
+  if (httpStatusCode === 413) {
+    return 'Fichier trop volumineux pour une requête unique vers le stockage cloud (erreur 413). Réessayez.';
+  }
   if (httpStatusCode === 405) {
-    return 'Endpoint S3 incorrect (utilisez https://s3.us-east-005.backblazeb2.com dans S3_ENDPOINT sur Render).';
+    return 'Endpoint S3 incorrect (utilisez s3.us-east-005.backblazeb2.com dans S3_ENDPOINT sur Render).';
+  }
+  if (/InvalidAccessKeyId/i.test(tag)) {
+    return `Clé S3_ACCESS_KEY_ID non reconnue par Backblaze (${detail}). Vérifiez le keyID (et qu’il n’est pas inversé avec l’applicationKey).`;
+  }
+  if (/SignatureDoesNotMatch/i.test(tag)) {
+    return `Clé secrète S3_SECRET_ACCESS_KEY ou région S3_REGION incorrecte (${detail}). Vérifiez l’applicationKey et la région.`;
   }
   if (
     httpStatusCode === 403 ||
-    /AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|Unauthorized/i.test(tag)
+    /AccessDenied|Unauthorized/i.test(tag)
   ) {
-    return 'Accès refusé par le stockage cloud (vérifiez la clé Backblaze et ses droits d’écriture).';
+    return `Droits d’écriture refusés par Backblaze (${detail}). Vérifiez que la clé a bien « Read and Write » sur ce bucket.`;
+  }
+  if (/AuthorizationHeaderMalformed/i.test(tag)) {
+    return `Région S3_REGION incompatible avec l’endpoint (${detail}). Vérifiez S3_REGION.`;
   }
   if (/NoSuchBucket/i.test(tag)) {
-    return 'Bucket de stockage cloud introuvable (vérifiez S3_BUCKET et S3_ENDPOINT).';
+    return `Bucket de stockage cloud introuvable (${detail}). Vérifiez S3_BUCKET et S3_ENDPOINT.`;
   }
-  return 'Erreur lors de l’enregistrement sur le stockage cloud.';
+  return `Erreur lors de l’enregistrement sur le stockage cloud (${detail}).`;
+}
+
+const S3_MULTIPART_PART_SIZE = 5 * 1024 * 1024; // 5 MiB (minimum S3 / Backblaze B2 part size)
+
+async function uploadFileToS3(
+  storage: S3StorageConfig,
+  localPath: string,
+  key: string,
+  contentType: string,
+  size: number,
+): Promise<void> {
+  if (size <= S3_MULTIPART_PART_SIZE) {
+    const body = await fs.promises.readFile(localPath);
+    await storage.client.send(
+      new PutObjectCommand({
+        Bucket: storage.bucket,
+        Key: key,
+        Body: body,
+        ContentType: contentType,
+        ContentLength: body.length,
+      }),
+    );
+    return;
+  }
+
+  const createRes = await storage.client.send(
+    new CreateMultipartUploadCommand({
+      Bucket: storage.bucket,
+      Key: key,
+      ContentType: contentType,
+    }),
+  );
+  const uploadId = createRes.UploadId;
+  if (!uploadId) {
+    throw new Error('Missing multipart upload ID');
+  }
+
+  const completedParts: Array<{ ETag: string; PartNumber: number }> = [];
+  let fileHandle: fs.promises.FileHandle | null = null;
+  try {
+    fileHandle = await fs.promises.open(localPath, 'r');
+    const totalParts = Math.ceil(size / S3_MULTIPART_PART_SIZE);
+    const CONCURRENCY = 3;
+
+    const uploadSinglePart = async (partNumber: number) => {
+      const offset = (partNumber - 1) * S3_MULTIPART_PART_SIZE;
+      const length = Math.min(S3_MULTIPART_PART_SIZE, size - offset);
+      const buffer = Buffer.allocUnsafe(length);
+      let filled = 0;
+      while (filled < length) {
+        const { bytesRead } = await fileHandle!.read(
+          buffer,
+          filled,
+          length - filled,
+          offset + filled,
+        );
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      const partBody = filled === length ? buffer : buffer.subarray(0, filled);
+      const partRes = await storage.client.send(
+        new UploadPartCommand({
+          Bucket: storage.bucket,
+          Key: key,
+          UploadId: uploadId,
+          PartNumber: partNumber,
+          Body: partBody,
+          ContentLength: partBody.length,
+        }),
+      );
+      if (!partRes.ETag) {
+        throw new Error(`Missing ETag for multipart part ${partNumber}`);
+      }
+      completedParts.push({ ETag: partRes.ETag, PartNumber: partNumber });
+    };
+
+    for (let start = 1; start <= totalParts; start += CONCURRENCY) {
+      const batch: Promise<void>[] = [];
+      for (let p = start; p < start + CONCURRENCY && p <= totalParts; p++) {
+        batch.push(uploadSinglePart(p));
+      }
+      await Promise.all(batch);
+    }
+
+    completedParts.sort((a, b) => a.PartNumber - b.PartNumber);
+
+    await storage.client.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: storage.bucket,
+        Key: key,
+        UploadId: uploadId,
+        MultipartUpload: {
+          Parts: completedParts,
+        },
+      }),
+    );
+  } catch (err) {
+    await storage.client
+      .send(
+        new AbortMultipartUploadCommand({
+          Bucket: storage.bucket,
+          Key: key,
+          UploadId: uploadId,
+        }),
+      )
+      .catch(() => {});
+    throw err;
+  } finally {
+    if (fileHandle) {
+      await fileHandle.close().catch(() => {});
+    }
+  }
 }
 
 function resolveS3BlobKey(blobName: string): string {
@@ -879,22 +1049,24 @@ async function startServer() {
       const nowIso = new Date().toISOString();
       const nowMs = Date.now();
       const created: StoredFileRecord[] = [];
+      let failedStage = 'prepare';
+      let failedFileSize = 0;
 
       try {
         for (const item of uploaded) {
+          failedFileSize = item.size;
           const originalName = sanitizeFileName(decodeUploadedFilename(item.originalname));
           const mimeType = item.mimetype || 'application/octet-stream';
           const blobName = path.basename(item.filename);
 
           if (s3Storage) {
-            await s3Storage.client.send(
-              new PutObjectCommand({
-                Bucket: s3Storage.bucket,
-                Key: resolveS3BlobKey(blobName),
-                Body: fs.createReadStream(item.path),
-                ContentType: mimeType,
-                ContentLength: item.size,
-              }),
+            failedStage = 's3_upload';
+            await uploadFileToS3(
+              s3Storage,
+              item.path,
+              resolveS3BlobKey(blobName),
+              mimeType,
+              item.size,
             );
           }
 
@@ -913,9 +1085,20 @@ async function startServer() {
           created.push(record);
         }
 
+        failedStage = 'persist_store';
         await persistStore();
       } catch (err) {
-        console.error('S3 upload/persist failed:', getS3ErrorMeta(err));
+        console.error(
+          'S3 upload/persist failed:',
+          JSON.stringify({
+            ...getS3ErrorMeta(err),
+            stage: failedStage,
+            endpoint: s3Storage?.endpointHost ?? 'local',
+            region: s3Storage?.region ?? 'local',
+            bucket: s3Storage?.bucket ?? 'local',
+            fileSize: failedFileSize,
+          }),
+        );
         // Roll back any records pushed during failed batch
         for (const r of created) {
           const idx = store.files.findIndex((f) => f.id === r.id);
@@ -931,7 +1114,8 @@ async function startServer() {
               .catch(() => {});
           }
         }
-        res.status(502).json({
+        const status = getS3ErrorMeta(err).httpStatusCode === 413 ? 413 : 502;
+        res.status(status).json({
           error: getFriendlyS3WriteError(err),
         });
         return;
@@ -1561,6 +1745,9 @@ async function startServer() {
       res.status(500).json({ error: 'Erreur interne du serveur.' });
     }
   });
+
+  httpServer.headersTimeout = 120 * 1000;
+  httpServer.requestTimeout = 10 * 60 * 1000;
 
   const PORT = Number(process.env.PORT || 3000);
   httpServer.listen(PORT, '0.0.0.0', () => {
