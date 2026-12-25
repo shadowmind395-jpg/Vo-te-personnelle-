@@ -14,6 +14,8 @@ export type PreviewKind =
   | 'text'
   | 'html'
   | 'cbz'
+  | 'office'
+  | 'epub'
   | 'none';
 
 export type LockType = 'pin' | 'password';

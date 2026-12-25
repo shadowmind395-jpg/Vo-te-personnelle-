@@ -454,9 +454,40 @@ let lastLoggedSyncErrorKey = '';
 let lastLoggedSyncErrorAt = 0;
 let storeWriteVersion = 0;
 let activeSyncPromise: Promise<'updated' | 'not_modified' | 'missing' | 'error'> | null = null;
-const STORE_SYNC_TTL_MS = 5_000;
-const STORE_SYNC_ERROR_BACKOFF_MS = 30_000;
+const STORE_SYNC_TTL_MS = 30_000;
+const STORE_SYNC_ERROR_BACKOFF_MS = 120_000;
 const STORE_SYNC_ERROR_LOG_COOLDOWN_MS = 60_000;
+const MAX_CACHEABLE_FILE_BYTES = 25 * 1024 * 1024; // 25 MiB per file
+const MAX_LOCAL_CACHE_BYTES = 150 * 1024 * 1024; // 150 MiB total bounded cache
+
+async function pruneLocalBlobCache(): Promise<void> {
+  try {
+    const entries = await fs.promises.readdir(BLOBS_DIR, { withFileTypes: true });
+    const stats: Array<{ fullPath: string; size: number; mtimeMs: number }> = [];
+    let totalBytes = 0;
+
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name.endsWith('.tmp')) continue;
+      if (!/^[a-f0-9-]+$/i.test(entry.name)) continue;
+      const fullPath = path.resolve(BLOBS_DIR, entry.name);
+      if (!fullPath.startsWith(BLOBS_DIR + path.sep)) continue;
+      const st = await fs.promises.stat(fullPath).catch(() => null);
+      if (!st) continue;
+      totalBytes += st.size;
+      stats.push({ fullPath, size: st.size, mtimeMs: st.mtimeMs });
+    }
+
+    if (totalBytes <= MAX_LOCAL_CACHE_BYTES) return;
+    stats.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const item of stats) {
+      if (totalBytes <= MAX_LOCAL_CACHE_BYTES) break;
+      await fs.promises.unlink(item.fullPath).catch(() => {});
+      totalBytes -= item.size;
+    }
+  } catch {
+    // Non-fatal cache maintenance error
+  }
+}
 
 async function syncStoreFromS3(
   force = false,
@@ -616,98 +647,282 @@ function persistStore(): Promise<void> {
   return nextWrite;
 }
 
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  // Images
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.jpe': 'image/jpeg',
+  '.jfif': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.svg': 'image/svg+xml',
+  // Videos
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.ogv': 'video/ogg',
+  '.3gp': 'video/3gpp',
+  '.3g2': 'video/3gpp2',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.mpeg': 'video/mpeg',
+  '.mpg': 'video/mpeg',
+  '.wmv': 'video/x-ms-wmv',
+  '.flv': 'video/x-flv',
+  // Audio
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.opus': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.weba': 'audio/webm',
+  '.aiff': 'audio/aiff',
+  '.aif': 'audio/aiff',
+  '.wma': 'audio/x-ms-wma',
+  '.mid': 'audio/midi',
+  '.midi': 'audio/midi',
+  // Documents & Books
+  '.pdf': 'application/pdf',
+  '.html': 'text/html',
+  '.htm': 'text/html',
+  '.cbz': 'application/vnd.comicbook+zip',
+  '.zip': 'application/zip',
+  '.epub': 'application/epub+zip',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.odt': 'application/vnd.oasis.opendocument.text',
+  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  '.odp': 'application/vnd.oasis.opendocument.presentation',
+  // Text / Data / Code
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.markdown': 'text/markdown',
+  '.csv': 'text/csv',
+  '.tsv': 'text/tab-separated-values',
+  '.json': 'application/json',
+  '.jsonl': 'text/plain',
+  '.xml': 'application/xml',
+  '.yaml': 'text/plain',
+  '.yml': 'text/plain',
+  '.toml': 'text/plain',
+  '.ini': 'text/plain',
+  '.cfg': 'text/plain',
+  '.conf': 'text/plain',
+  '.log': 'text/plain',
+  '.srt': 'text/plain',
+  '.vtt': 'text/plain',
+  '.sql': 'text/plain',
+  '.js': 'text/plain',
+  '.mjs': 'text/plain',
+  '.cjs': 'text/plain',
+  '.ts': 'text/plain',
+  '.tsx': 'text/plain',
+  '.jsx': 'text/plain',
+  '.css': 'text/plain',
+  '.scss': 'text/plain',
+  '.less': 'text/plain',
+  '.py': 'text/plain',
+  '.java': 'text/plain',
+  '.c': 'text/plain',
+  '.cpp': 'text/plain',
+  '.cc': 'text/plain',
+  '.h': 'text/plain',
+  '.hpp': 'text/plain',
+  '.cs': 'text/plain',
+  '.go': 'text/plain',
+  '.rs': 'text/plain',
+  '.php': 'text/plain',
+  '.rb': 'text/plain',
+  '.sh': 'text/plain',
+  '.bash': 'text/plain',
+  '.zsh': 'text/plain',
+  '.bat': 'text/plain',
+  '.ps1': 'text/plain',
+  '.swift': 'text/plain',
+  '.kt': 'text/plain',
+  '.dart': 'text/plain',
+  '.vue': 'text/plain',
+  '.svelte': 'text/plain',
+  '.graphql': 'text/plain',
+  '.tex': 'text/plain',
+  '.bib': 'text/plain',
+};
+
+const MIME_ALIAS_MAP: Record<string, string> = {
+  'image/jpg': 'image/jpeg',
+  'image/pjpeg': 'image/jpeg',
+  'image/x-png': 'image/png',
+  'image/x-ms-bmp': 'image/bmp',
+  'image/vnd.microsoft.icon': 'image/x-icon',
+  'image/heic-sequence': 'image/heic',
+  'image/heif-sequence': 'image/heif',
+  'video/x-m4v': 'video/mp4',
+  'audio/mp3': 'audio/mpeg',
+  'audio/x-mp3': 'audio/mpeg',
+  'audio/x-m4a': 'audio/mp4',
+  'audio/m4a': 'audio/mp4',
+  'audio/x-wav': 'audio/wav',
+  'audio/wave': 'audio/wav',
+  'audio/x-flac': 'audio/flac',
+  'audio/x-aac': 'audio/aac',
+};
+
+const OFFICE_EXTENSIONS = new Set(['.docx', '.xlsx', '.pptx', '.odt', '.ods', '.odp']);
+
+const TEXT_PREVIEW_EXTENSIONS = new Set([
+  '.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.jsonl', '.xml',
+  '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf', '.log', '.srt', '.vtt',
+  '.sql', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.css', '.scss',
+  '.less', '.py', '.java', '.c', '.cpp', '.cc', '.h', '.hpp', '.cs', '.go',
+  '.rs', '.php', '.rb', '.sh', '.bash', '.zsh', '.bat', '.ps1', '.swift',
+  '.kt', '.dart', '.vue', '.svelte', '.graphql', '.tex', '.bib', '.env',
+  '.gitignore', '.dockerfile',
+]);
+
+function resolveEffectiveMimeType(originalName: string, rawMimeType?: string): string {
+  const base = (rawMimeType || '').split(';')[0]?.trim().toLowerCase() || '';
+  const aliased = MIME_ALIAS_MAP[base] || base;
+  const ext = path.extname(originalName).toLowerCase();
+  const inferred = EXTENSION_MIME_MAP[ext];
+
+  if (!aliased || aliased === 'application/octet-stream' || aliased === 'binary/octet-stream') {
+    return inferred || 'application/octet-stream';
+  }
+  // Prefer extension MIME for known office/epub/cbz/image/video/audio containers when browser mislabels them
+  if (inferred && (aliased === 'application/zip' || aliased === 'application/x-zip-compressed')) {
+    if (ext === '.cbz' || ext === '.epub' || OFFICE_EXTENSIONS.has(ext)) {
+      return inferred;
+    }
+  }
+  return aliased;
+}
+
 const INLINE_SAFE_MIME_TYPES = new Set([
   'image/jpeg',
   'image/png',
   'image/webp',
   'image/gif',
   'image/avif',
+  'image/bmp',
+  'image/x-icon',
+  'image/tiff',
+  'image/heic',
+  'image/heif',
+  'image/svg+xml',
   'video/mp4',
   'video/webm',
   'video/ogg',
   'video/quicktime',
+  'video/3gpp',
+  'video/3gpp2',
+  'video/x-matroska',
+  'video/x-msvideo',
+  'video/mpeg',
   'audio/mpeg',
   'audio/ogg',
   'audio/wav',
   'audio/webm',
   'audio/mp4',
+  'audio/aac',
+  'audio/flac',
+  'audio/aiff',
+  'audio/midi',
   'application/pdf',
   'text/plain',
 ]);
 
 function getPreviewKind(originalName: string, mimeType: string): PreviewKind {
-  const lowerMime = mimeType.toLowerCase();
+  const effectiveMime = resolveEffectiveMimeType(originalName, mimeType);
   const ext = path.extname(originalName).toLowerCase();
 
-  if (ext === '.html' || ext === '.htm' || lowerMime === 'text/html') {
+  if (ext === '.html' || ext === '.htm' || effectiveMime === 'text/html') {
     return 'html';
+  }
+  if (ext === '.epub' || effectiveMime === 'application/epub+zip') {
+    return 'epub';
+  }
+  if (
+    OFFICE_EXTENSIONS.has(ext) ||
+    effectiveMime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    effectiveMime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+    effectiveMime === 'application/vnd.openxmlformats-officedocument.presentationml.presentation' ||
+    effectiveMime === 'application/vnd.oasis.opendocument.text' ||
+    effectiveMime === 'application/vnd.oasis.opendocument.spreadsheet' ||
+    effectiveMime === 'application/vnd.oasis.opendocument.presentation'
+  ) {
+    return 'office';
   }
   if (
     ext === '.cbz' ||
     ext === '.zip' ||
-    lowerMime === 'application/vnd.comicbook+zip' ||
-    lowerMime === 'application/x-cbz' ||
-    lowerMime === 'application/zip' ||
-    lowerMime === 'application/x-zip-compressed'
+    effectiveMime === 'application/vnd.comicbook+zip' ||
+    effectiveMime === 'application/x-cbz' ||
+    effectiveMime === 'application/zip' ||
+    effectiveMime === 'application/x-zip-compressed'
   ) {
     return 'cbz';
   }
-  if (lowerMime === 'application/pdf' || ext === '.pdf') {
+  if (effectiveMime === 'application/pdf' || ext === '.pdf') {
     return 'pdf';
   }
-  if (
-    lowerMime === 'image/jpeg' ||
-    lowerMime === 'image/png' ||
-    lowerMime === 'image/webp' ||
-    lowerMime === 'image/gif' ||
-    lowerMime === 'image/avif'
-  ) {
+  if (effectiveMime.startsWith('image/')) {
     return 'image';
   }
-  if (
-    lowerMime === 'video/mp4' ||
-    lowerMime === 'video/webm' ||
-    lowerMime === 'video/ogg' ||
-    lowerMime === 'video/quicktime'
-  ) {
+  if (effectiveMime.startsWith('video/')) {
     return 'video';
   }
-  if (
-    lowerMime === 'audio/mpeg' ||
-    lowerMime === 'audio/ogg' ||
-    lowerMime === 'audio/wav' ||
-    lowerMime === 'audio/webm' ||
-    lowerMime === 'audio/mp4'
-  ) {
+  if (effectiveMime.startsWith('audio/')) {
     return 'audio';
   }
-  if (lowerMime === 'text/plain' || ext === '.txt' || ext === '.md') {
+  if (
+    TEXT_PREVIEW_EXTENSIONS.has(ext) ||
+    effectiveMime.startsWith('text/') ||
+    effectiveMime === 'application/json' ||
+    effectiveMime === 'application/xml' ||
+    effectiveMime === 'application/javascript' ||
+    effectiveMime === 'text/javascript'
+  ) {
     return 'text';
   }
   return 'none';
 }
 
 function canPreviewInline(mimeType: string, originalName = ''): boolean {
-  if (INLINE_SAFE_MIME_TYPES.has(mimeType.toLowerCase())) return true;
-  const kind = getPreviewKind(originalName, mimeType);
-  return kind === 'html' || kind === 'cbz';
+  const effectiveMime = resolveEffectiveMimeType(originalName, mimeType);
+  if (INLINE_SAFE_MIME_TYPES.has(effectiveMime)) return true;
+  const kind = getPreviewKind(originalName, effectiveMime);
+  return kind !== 'none';
 }
 
 function categorizeFile(originalName: string, mimeType: string): FileCategory {
-  const kind = getPreviewKind(originalName, mimeType);
+  const effectiveMime = resolveEffectiveMimeType(originalName, mimeType);
+  const kind = getPreviewKind(originalName, effectiveMime);
   if (kind === 'html' || kind === 'cbz') return 'webtoon';
-  const lower = mimeType.toLowerCase();
-  if (lower.startsWith('image/')) return 'photo';
-  if (lower.startsWith('video/')) return 'video';
-  if (lower.startsWith('audio/')) return 'audio';
+  if (kind === 'office' || kind === 'epub' || kind === 'pdf' || kind === 'text') {
+    return 'document';
+  }
+  if (effectiveMime.startsWith('image/')) return 'photo';
+  if (effectiveMime.startsWith('video/')) return 'video';
+  if (effectiveMime.startsWith('audio/')) return 'audio';
   if (
-    lower === 'application/pdf' ||
-    lower.startsWith('text/') ||
-    lower.includes('document') ||
-    lower.includes('spreadsheet') ||
-    lower.includes('presentation') ||
-    lower === 'application/msword' ||
-    lower === 'application/rtf'
+    effectiveMime.includes('document') ||
+    effectiveMime.includes('spreadsheet') ||
+    effectiveMime.includes('presentation') ||
+    effectiveMime === 'application/msword' ||
+    effectiveMime === 'application/rtf'
   ) {
     return 'document';
   }
@@ -864,29 +1079,45 @@ function applyResponseHeaders(
   file: StoredFileRecord,
   forceDownload: boolean,
   inlineTextMode: boolean,
+  cacheSeconds = 0,
 ): void {
-  const previewKind = getPreviewKind(file.originalName, file.mimeType);
-  const safeInline =
-    !forceDownload && INLINE_SAFE_MIME_TYPES.has(file.mimeType.toLowerCase());
+  const effectiveMime = resolveEffectiveMimeType(file.originalName, file.mimeType);
+  const previewKind = getPreviewKind(file.originalName, effectiveMime);
+  const safeInline = !forceDownload && INLINE_SAFE_MIME_TYPES.has(effectiveMime);
 
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Cache-Control', 'private, no-store');
+  if (!forceDownload && cacheSeconds > 0) {
+    res.setHeader('Cache-Control', `private, max-age=${cacheSeconds}`);
+    res.setHeader('Vary', 'Authorization, Range');
+  } else {
+    res.setHeader('Cache-Control', 'private, no-store');
+  }
   res.setHeader('Accept-Ranges', 'bytes');
 
   const encodedName = encodeURIComponent(file.originalName);
   if (inlineTextMode && (previewKind === 'html' || previewKind === 'text')) {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
-  } else if (!forceDownload && previewKind === 'cbz') {
+  } else if (
+    !forceDownload &&
+    (previewKind === 'cbz' || previewKind === 'office' || previewKind === 'epub')
+  ) {
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
   } else if (safeInline) {
-    res.setHeader('Content-Type', file.mimeType);
+    if (effectiveMime === 'image/svg+xml') {
+      // Sandbox SVG so embedded scripts can never execute even if opened directly
+      res.setHeader(
+        'Content-Security-Policy',
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+      );
+    }
+    res.setHeader('Content-Type', effectiveMime);
     res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodedName}`);
   } else {
     res.setHeader(
       'Content-Type',
-      forceDownload ? 'application/octet-stream' : file.mimeType || 'application/octet-stream',
+      forceDownload ? 'application/octet-stream' : effectiveMime || 'application/octet-stream',
     );
     res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodedName}`);
   }
@@ -898,6 +1129,7 @@ async function sendFileStream(
   file: StoredFileRecord,
   forceDownload: boolean,
   inlineTextMode = false,
+  cacheSeconds = 0,
 ): Promise<void> {
   const rangeHeader = req.headers.range;
   let validRange: string | undefined;
@@ -908,6 +1140,48 @@ async function sendFileStream(
       return;
     }
     validRange = `bytes=${match[1]}-${match[2]}`;
+  }
+
+  let localBlobPath: string | null = null;
+  try {
+    localBlobPath = resolveBlobPath(file.blobName);
+  } catch {
+    localBlobPath = null;
+  }
+
+  // Serve directly from bounded local disk cache when available (0 B2 download bytes)
+  if (localBlobPath && fs.existsSync(localBlobPath)) {
+    const stat = fs.statSync(localBlobPath);
+    if (file.size <= 0 || stat.size === file.size) {
+      const nowDate = new Date();
+      void fs.promises.utimes(localBlobPath, nowDate, nowDate).catch(() => {});
+      const total = stat.size;
+      applyResponseHeaders(res, file, forceDownload, inlineTextMode, cacheSeconds);
+
+      if (rangeHeader && total > 0) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (!match) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        const start = match[1] ? Number(match[1]) : 0;
+        const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+        if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        const chunkSize = end - start + 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(chunkSize));
+        fs.createReadStream(localBlobPath, { start, end }).pipe(res);
+        return;
+      }
+
+      res.setHeader('Content-Length', String(total));
+      fs.createReadStream(localBlobPath).pipe(res);
+      return;
+    }
   }
 
   if (s3Storage) {
@@ -929,7 +1203,7 @@ async function sendFileStream(
       );
 
       if (s3Res.Body) {
-        applyResponseHeaders(res, file, forceDownload, inlineTextMode);
+        applyResponseHeaders(res, file, forceDownload, inlineTextMode, cacheSeconds);
         if (s3Res.ContentRange) {
           res.status(206);
           res.setHeader('Content-Range', s3Res.ContentRange);
@@ -942,6 +1216,50 @@ async function sendFileStream(
           s3Res.Body instanceof Readable
             ? s3Res.Body
             : Readable.fromWeb(s3Res.Body as never);
+
+        const shouldCacheToDisk =
+          Boolean(localBlobPath) &&
+          !validRange &&
+          file.size > 0 &&
+          file.size <= MAX_CACHEABLE_FILE_BYTES &&
+          !s3Res.ContentRange;
+
+        if (shouldCacheToDisk && localBlobPath) {
+          const tmpCachePath = `${localBlobPath}.${crypto.randomUUID()}.tmp`;
+          const cacheWriter = fs.createWriteStream(tmpCachePath);
+          let cacheFailed = false;
+          cacheWriter.on('error', () => {
+            cacheFailed = true;
+            void fs.promises.unlink(tmpCachePath).catch(() => {});
+          });
+          nodeStream.on('data', (chunk) => {
+            if (!cacheFailed) cacheWriter.write(chunk);
+          });
+          nodeStream.on('end', () => {
+            if (cacheFailed) return;
+            cacheWriter.end(() => {
+              void fs.promises
+                .rename(tmpCachePath, localBlobPath!)
+                .then(() => pruneLocalBlobCache())
+                .catch(() => {
+                  void fs.promises.unlink(tmpCachePath).catch(() => {});
+                });
+            });
+          });
+          nodeStream.on('error', () => {
+            cacheFailed = true;
+            cacheWriter.destroy();
+            void fs.promises.unlink(tmpCachePath).catch(() => {});
+            if (!res.headersSent) {
+              res.status(500).json({ error: 'Erreur de lecture du fichier.' });
+            } else {
+              res.end();
+            }
+          });
+          nodeStream.pipe(res);
+          return;
+        }
+
         nodeStream.on('error', () => {
           if (!res.headersSent) {
             res.status(500).json({ error: 'Erreur de lecture du fichier.' });
@@ -964,7 +1282,8 @@ async function sendFileStream(
         const safeMsg = getSafeS3ErrorMessage(err);
         if (httpStatus === 403 && /cap|bandwidth|quota/i.test(safeMsg)) {
           res.status(503).json({
-            error: 'Quota de téléchargement Backblaze B2 temporairement atteint.',
+            error:
+              'Quota quotidien de téléchargement Backblaze B2 atteint (1 Go/jour). Réinitialisation automatique à minuit UTC ou réglable dans Caps & Alerts.',
           });
           return;
         }
@@ -1189,11 +1508,12 @@ async function startServer() {
       let failedStage = 'prepare';
       let failedFileSize = 0;
 
+      let uploadCommitted = false;
       try {
         for (const item of uploaded) {
           failedFileSize = item.size;
           const originalName = sanitizeFileName(decodeUploadedFilename(item.originalname));
-          const mimeType = item.mimetype || 'application/octet-stream';
+          const mimeType = resolveEffectiveMimeType(originalName, item.mimetype);
           const blobName = path.basename(item.filename);
 
           if (s3Storage) {
@@ -1227,6 +1547,7 @@ async function startServer() {
 
         failedStage = 'persist_store';
         await persistStore();
+        uploadCommitted = true;
       } catch (err) {
         console.error(
           'S3 upload/persist failed:',
@@ -1262,7 +1583,14 @@ async function startServer() {
       } finally {
         if (s3Storage) {
           for (const item of uploaded) {
-            await fs.promises.unlink(item.path).catch(() => {});
+            const keepInCache =
+              uploadCommitted && item.size > 0 && item.size <= MAX_CACHEABLE_FILE_BYTES;
+            if (!keepInCache) {
+              await fs.promises.unlink(item.path).catch(() => {});
+            }
+          }
+          if (uploadCommitted) {
+            void pruneLocalBlobCache();
           }
         }
       }
@@ -1433,7 +1761,7 @@ async function startServer() {
       return;
     }
     const inlineTextMode = req.query.inline === 'text';
-    await sendFileStream(req, res, file, forceDownload, inlineTextMode);
+    await sendFileStream(req, res, file, forceDownload, inlineTextMode, 3600);
   });
 
   // Share link management (Owner)
@@ -1852,7 +2180,7 @@ async function startServer() {
       return;
     }
     const inlineTextMode = req.query.inline === 'text';
-    await sendFileStream(req, res, file, forceDownload, inlineTextMode);
+    await sendFileStream(req, res, file, forceDownload, inlineTextMode, 600);
   });
 
   // =========================================================================

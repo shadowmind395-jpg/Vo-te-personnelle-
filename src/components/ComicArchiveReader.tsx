@@ -3,12 +3,15 @@ import JSZip from 'jszip';
 import {
   ArrowRight,
   Download,
+  FileText,
+  FolderArchive,
   Loader2,
+  RefreshCw,
   Rows3,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { naturalCompare } from '../utils/format';
+import { formatBytes, naturalCompare } from '../utils/format';
 import { getReadingProgress, saveReadingProgress } from '../utils/readingProgress';
 
 interface ComicArchiveReaderProps {
@@ -27,7 +30,27 @@ interface ExtractedPage {
   url: string;
 }
 
-const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|avif)$/i;
+interface ArchiveFileEntry {
+  name: string;
+  size: number;
+  entry: JSZip.JSZipObject;
+}
+
+const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|avif|bmp|heic|heif)$/i;
+const TEXT_EXT_REGEX = /\.(txt|md|csv|tsv|json|xml|yaml|yml|log|srt|vtt|html?|css|js|ts|py|sql|ini|conf)$/i;
+
+function getArchiveHttpError(status: number): string {
+  if (status === 403) {
+    return 'Lecture refusée par le stockage cloud (vérifiez les droits Read sur Backblaze B2).';
+  }
+  if (status === 404) {
+    return 'Archive introuvable sur le stockage cloud.';
+  }
+  if (status === 503) {
+    return 'Quota de téléchargement du stockage cloud temporairement atteint.';
+  }
+  return `Impossible de charger l’archive (HTTP ${status}).`;
+}
 
 export const ComicArchiveReader: React.FC<ComicArchiveReaderProps> = ({
   fileId,
@@ -41,11 +64,17 @@ export const ComicArchiveReader: React.FC<ComicArchiveReaderProps> = ({
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [pages, setPages] = useState<ExtractedPage[]>([]);
+  const [archiveFiles, setArchiveFiles] = useState<ArchiveFileEntry[]>([]);
+  const [selectedArchiveText, setSelectedArchiveText] = useState<{
+    name: string;
+    content: string;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [zoomScale, setZoomScale] = useState(1);
   const [seamless, setSeamless] = useState(true);
+  const [retryToken, setRetryToken] = useState(0);
   const restoredRef = useRef(false);
 
   useEffect(() => {
@@ -56,12 +85,14 @@ export const ComicArchiveReader: React.FC<ComicArchiveReaderProps> = ({
     setLoading(true);
     setError(null);
     setPages([]);
+    setArchiveFiles([]);
+    setSelectedArchiveText(null);
     setCurrentPage(1);
     restoredRef.current = false;
 
     fetch(inlineUrl, { signal: controller.signal })
       .then(async (res) => {
-        if (!res.ok) throw new Error('HTTP error');
+        if (!res.ok) throw new Error(getArchiveHttpError(res.status));
         return res.arrayBuffer();
       })
       .then(async (buffer) => {
@@ -77,7 +108,29 @@ export const ComicArchiveReader: React.FC<ComicArchiveReaderProps> = ({
           .sort((a, b) => naturalCompare(a.name, b.name));
 
         if (entries.length === 0) {
-          throw new Error('Aucune image trouvée dans cette archive.');
+          const allEntries = Object.values(zip.files)
+            .filter(
+              (entry) =>
+                !entry.dir &&
+                !entry.name.startsWith('__MACOSX/') &&
+                !entry.name.split('/').pop()?.startsWith('._'),
+            )
+            .sort((a, b) => naturalCompare(a.name, b.name))
+            .map((entry) => ({
+              name: entry.name,
+              size:
+                (entry as unknown as { _data?: { uncompressedSize?: number } })._data
+                  ?.uncompressedSize ?? 0,
+              entry,
+            }));
+
+          if (allEntries.length === 0) {
+            throw new Error('Cette archive ZIP est vide.');
+          }
+          if (active) {
+            setArchiveFiles(allEntries);
+          }
+          return;
         }
 
         const extracted: ExtractedPage[] = [];
@@ -111,7 +164,7 @@ export const ComicArchiveReader: React.FC<ComicArchiveReaderProps> = ({
       controller.abort();
       createdUrls.forEach((u) => URL.revokeObjectURL(u));
     };
-  }, [inlineUrl]);
+  }, [inlineUrl, retryToken]);
 
   // Restore saved reading position once pages are loaded
   useEffect(() => {
@@ -175,25 +228,151 @@ export const ComicArchiveReader: React.FC<ComicArchiveReaderProps> = ({
     );
   }
 
+  const openArchiveEntryText = async (item: ArchiveFileEntry) => {
+    try {
+      const content = await item.entry.async('string');
+      setSelectedArchiveText({ name: item.name, content: content.slice(0, 200000) });
+    } catch {
+      setSelectedArchiveText({
+        name: item.name,
+        content: 'Impossible de lire ce fichier en texte.',
+      });
+    }
+  };
+
+  const downloadArchiveEntry = async (item: ArchiveFileEntry) => {
+    if (!allowDownloads) return;
+    try {
+      const blob = await item.entry.async('blob');
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = item.name.split('/').pop() || item.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      // Ignore extraction failure
+    }
+  };
+
   if (error) {
     return (
       <div className="max-w-md w-full mx-4 bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-white">
         <p className="text-base font-medium truncate mb-2">{fileName}</p>
         <p className="text-xs text-slate-400 mb-6">{error}</p>
-        {allowDownloads ? (
-          <a
-            href={downloadUrl}
-            download={fileName}
-            className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors"
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <button
+            type="button"
+            onClick={() => setRetryToken((t) => t + 1)}
+            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors"
           >
-            <Download className="w-4 h-4" />
-            <span>Télécharger l’archive</span>
-          </a>
-        ) : (
-          <p className="text-xs text-slate-500">
-            Téléchargement désactivé par le propriétaire.
-          </p>
-        )}
+            <RefreshCw className="w-4 h-4" />
+            <span>Réessayer</span>
+          </button>
+          {allowDownloads ? (
+            <a
+              href={downloadUrl}
+              download={fileName}
+              className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors"
+            >
+              <Download className="w-4 h-4" />
+              <span>Télécharger l’archive</span>
+            </a>
+          ) : (
+            <p className="text-xs text-slate-500 w-full mt-2">
+              Téléchargement désactivé par le propriétaire.
+            </p>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (pages.length === 0 && archiveFiles.length > 0) {
+    return (
+      <div className="w-full h-full overflow-y-auto px-4 py-6 sm:px-8">
+        <div className="max-w-3xl mx-auto space-y-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 text-white">
+            <div className="flex items-center gap-2.5 mb-4">
+              <FolderArchive className="w-5 h-5 text-blue-400 shrink-0" />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold truncate">{fileName}</p>
+                <p className="text-xs text-slate-400">
+                  {archiveFiles.length} fichier{archiveFiles.length > 1 ? 's' : ''} dans cette archive
+                </p>
+              </div>
+            </div>
+
+            <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg overflow-hidden">
+              {archiveFiles.map((item) => {
+                const canReadText = TEXT_EXT_REGEX.test(item.name);
+                return (
+                  <div
+                    key={item.name}
+                    className="flex items-center justify-between gap-3 px-3.5 py-2.5 bg-slate-950/60 hover:bg-slate-800/60 transition-colors"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <FileText className="w-4 h-4 text-slate-400 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-slate-200 truncate">
+                          {item.name}
+                        </p>
+                        {item.size > 0 && (
+                          <p className="text-[11px] text-slate-500 tabular-nums">
+                            {formatBytes(item.size)}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {canReadText && (
+                        <button
+                          type="button"
+                          onClick={() => void openArchiveEntryText(item)}
+                          className="px-2.5 py-1 text-[11px] font-medium text-blue-300 bg-blue-600/15 hover:bg-blue-600/25 rounded-md transition-colors"
+                        >
+                          Lire
+                        </button>
+                      )}
+                      {allowDownloads && (
+                        <button
+                          type="button"
+                          onClick={() => void downloadArchiveEntry(item)}
+                          className="p-1.5 text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 rounded-md transition-colors"
+                          aria-label={`Télécharger ${item.name}`}
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {selectedArchiveText && (
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 text-white">
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <p className="text-xs font-semibold truncate text-blue-300">
+                  {selectedArchiveText.name}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setSelectedArchiveText(null)}
+                  className="text-xs text-slate-400 hover:text-white"
+                >
+                  Fermer
+                </button>
+              </div>
+              <pre className="text-xs font-mono text-slate-200 whitespace-pre-wrap break-words leading-relaxed max-h-[55vh] overflow-auto">
+                {selectedArchiveText.content}
+              </pre>
+            </div>
+          )}
+        </div>
       </div>
     );
   }
