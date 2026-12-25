@@ -307,7 +307,7 @@ async function uploadFileToS3(
   try {
     fileHandle = await fs.promises.open(localPath, 'r');
     const totalParts = Math.ceil(size / S3_MULTIPART_PART_SIZE);
-    const CONCURRENCY = 3;
+    const CONCURRENCY = 2;
 
     const uploadSinglePart = async (partNumber: number) => {
       const offset = (partNumber - 1) * S3_MULTIPART_PART_SIZE;
@@ -445,6 +445,7 @@ async function initStore(): Promise<void> {
         Bucket: s3Storage.bucket,
         Key: S3_STORE_KEY,
       }),
+      { abortSignal: AbortSignal.timeout(10_000) },
     );
     const raw = await streamToUtf8(res.Body);
     if (raw.trim()) {
