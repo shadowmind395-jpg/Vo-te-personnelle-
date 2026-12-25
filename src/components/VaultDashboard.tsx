@@ -95,6 +95,15 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     targetFolder: string;
   }>({ open: false, fileIds: [], targetFolder: 'Général' });
 
+  // File rename modal
+  const [renameModalState, setRenameModalState] = useState<{
+    open: boolean;
+    file: VaultFile | null;
+    baseName: string;
+    extension: string;
+    saving: boolean;
+  }>({ open: false, file: null, baseName: '', extension: '', saving: false });
+
   // Reading progress bookmarks
   const [progressMap, setProgressMap] = useState<
     Record<string, ReadingProgressEntry>
@@ -366,6 +375,78 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       setSelectedFileIds([]);
     } catch {
       setErrorMsg('Impossible de déplacer ces fichiers.');
+    }
+  };
+
+  const openRenameModal = (file: VaultFile) => {
+    const lastDot = file.originalName.lastIndexOf('.');
+    const hasExt =
+      lastDot > 0 &&
+      lastDot < file.originalName.length - 1 &&
+      file.originalName.length - lastDot <= 10 &&
+      !/[\s/\\]/.test(file.originalName.slice(lastDot));
+    setRenameModalState({
+      open: true,
+      file,
+      baseName: hasExt ? file.originalName.slice(0, lastDot) : file.originalName,
+      extension: hasExt ? file.originalName.slice(lastDot) : '',
+      saving: false,
+    });
+  };
+
+  const handleRenameFile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetFile = renameModalState.file;
+    if (!targetFile) return;
+    const rawBase = renameModalState.baseName.trim();
+    if (!rawBase) return;
+    const ext = renameModalState.extension;
+    const finalName =
+      ext && !rawBase.toLowerCase().endsWith(ext.toLowerCase())
+        ? `${rawBase}${ext}`
+        : rawBase;
+
+    setRenameModalState((prev) => ({ ...prev, saving: true }));
+    setErrorMsg(null);
+    try {
+      const token = await getIdToken();
+      const res = await fetch(`/api/vault/files/${encodeURIComponent(targetFile.id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ originalName: finalName }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.file) {
+        setErrorMsg(data.error || 'Impossible de renommer ce fichier.');
+        setRenameModalState((prev) => ({ ...prev, saving: false }));
+        return;
+      }
+      setFiles((prev) =>
+        prev.map((f) =>
+          f.id === targetFile.id
+            ? {
+                ...f,
+                originalName: data.file.originalName,
+                category: data.file.category,
+                canPreviewInline: data.file.canPreviewInline,
+                previewKind: data.file.previewKind,
+              }
+            : f,
+        ),
+      );
+      setRenameModalState({
+        open: false,
+        file: null,
+        baseName: '',
+        extension: '',
+        saving: false,
+      });
+    } catch {
+      setErrorMsg('Impossible de renommer ce fichier.');
+      setRenameModalState((prev) => ({ ...prev, saving: false }));
     }
   };
 
@@ -1155,6 +1236,15 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
+                              onClick={() => openRenameModal(file)}
+                              aria-label={`Renommer ${file.originalName}`}
+                              title="Renommer"
+                              className="p-1.5 text-slate-500 hover:text-slate-900 rounded-md hover:bg-slate-100"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
                               onClick={() =>
                                 setMoveModalState({
                                   open: true,
@@ -1271,6 +1361,15 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                           </td>
                           <td className="py-2.5 pl-3 pr-4 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => openRenameModal(file)}
+                                aria-label={`Renommer ${file.originalName}`}
+                                title="Renommer"
+                                className="p-1 text-slate-500 hover:text-slate-900"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1775,6 +1874,108 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg"
               >
                 Déplacer
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Rename File Modal */}
+      {renameModalState.open && renameModalState.file && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Renommer le fichier"
+        >
+          <form
+            onSubmit={handleRenameFile}
+            className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900">
+                Renommer le fichier
+              </h3>
+              <button
+                type="button"
+                onClick={() =>
+                  setRenameModalState({
+                    open: false,
+                    file: null,
+                    baseName: '',
+                    extension: '',
+                    saving: false,
+                  })
+                }
+                aria-label="Fermer"
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label
+                htmlFor="rename-file-input"
+                className="block text-xs font-medium text-slate-700 mb-1.5"
+              >
+                Nouveau nom
+              </label>
+              <div className="flex items-stretch">
+                <input
+                  id="rename-file-input"
+                  type="text"
+                  maxLength={Math.max(10, 160 - renameModalState.extension.length)}
+                  required
+                  autoFocus
+                  value={renameModalState.baseName}
+                  onChange={(e) =>
+                    setRenameModalState((prev) => ({
+                      ...prev,
+                      baseName: e.target.value,
+                    }))
+                  }
+                  placeholder="Ex. Chapitre 1 - Au naturel"
+                  className={`flex-1 min-w-0 px-3.5 py-2.5 text-sm border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 ${
+                    renameModalState.extension ? 'rounded-l-lg' : 'rounded-lg'
+                  }`}
+                />
+                {renameModalState.extension && (
+                  <span className="inline-flex items-center px-3 text-xs font-medium text-slate-600 bg-slate-50 border border-l-0 border-slate-200 rounded-r-lg select-none">
+                    {renameModalState.extension}
+                  </span>
+                )}
+              </div>
+              {renameModalState.extension && (
+                <p className="text-xs text-slate-500 mt-1.5">
+                  L’extension {renameModalState.extension} est conservée automatiquement pour garantir la lecture.
+                </p>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={renameModalState.saving}
+                onClick={() =>
+                  setRenameModalState({
+                    open: false,
+                    file: null,
+                    baseName: '',
+                    extension: '',
+                    saving: false,
+                  })
+                }
+                className="px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-lg disabled:opacity-50"
+              >
+                Annuler
+              </button>
+              <button
+                type="submit"
+                disabled={renameModalState.saving || !renameModalState.baseName.trim()}
+                className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg disabled:opacity-50"
+              >
+                {renameModalState.saving ? 'Enregistrement...' : 'Enregistrer'}
               </button>
             </div>
           </form>
