@@ -231,6 +231,17 @@ function getS3ErrorMeta(err: unknown): {
   };
 }
 
+function getSafeS3ErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : '';
+  if (!raw) return '';
+  return raw
+    .replace(/https?:\/\/\S+/gi, '[url]')
+    .replace(/[A-Za-z0-9+/=_-]{24,}/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160);
+}
+
 function getFriendlyS3WriteError(err: unknown): string {
   const { name, code, httpStatusCode } = getS3ErrorMeta(err);
   const tag = `${name} ${code}`;
@@ -436,45 +447,146 @@ function isAntiCaptureEnabled(ownerUid: string): boolean {
 
 let store: VaultStore = loadStore();
 let writeChain: Promise<void> = Promise.resolve();
+let lastStoreETag: string | null = null;
+let lastStoreSyncAt = 0;
+let lastStoreErrorAt = 0;
+let lastLoggedSyncErrorKey = '';
+let lastLoggedSyncErrorAt = 0;
+let storeWriteVersion = 0;
+let activeSyncPromise: Promise<'updated' | 'not_modified' | 'missing' | 'error'> | null = null;
+const STORE_SYNC_TTL_MS = 5_000;
+const STORE_SYNC_ERROR_BACKOFF_MS = 30_000;
+const STORE_SYNC_ERROR_LOG_COOLDOWN_MS = 60_000;
+
+async function syncStoreFromS3(
+  force = false,
+): Promise<'updated' | 'not_modified' | 'missing' | 'error'> {
+  if (!s3Storage) return 'not_modified';
+
+  if (writeChain) {
+    await writeChain.catch(() => {});
+  }
+
+  const now = Date.now();
+  if (!force) {
+    if (now - lastStoreSyncAt < STORE_SYNC_TTL_MS) {
+      return 'not_modified';
+    }
+    if (lastStoreErrorAt > 0 && now - lastStoreErrorAt < STORE_SYNC_ERROR_BACKOFF_MS) {
+      return 'error';
+    }
+  }
+
+  if (activeSyncPromise) {
+    return activeSyncPromise;
+  }
+
+  const runSync = async (): Promise<'updated' | 'not_modified' | 'missing' | 'error'> => {
+    const versionBeforeGet = storeWriteVersion;
+    try {
+      const res = await s3Storage.client.send(
+        new GetObjectCommand({
+          Bucket: s3Storage.bucket,
+          Key: S3_STORE_KEY,
+          ...(lastStoreETag ? { IfNoneMatch: lastStoreETag } : {}),
+        }),
+        { abortSignal: AbortSignal.timeout(10_000) },
+      );
+
+      if (storeWriteVersion !== versionBeforeGet) {
+        return 'not_modified';
+      }
+
+      const raw = await streamToUtf8(res.Body);
+      if (storeWriteVersion !== versionBeforeGet) {
+        return 'not_modified';
+      }
+
+      if (raw.trim()) {
+        // Validate JSON before replacing in-memory state so a partial payload never wipes store
+        const parsedCheck = JSON.parse(raw) as unknown;
+        if (parsedCheck && typeof parsedCheck === 'object' && !Array.isArray(parsedCheck)) {
+          store = parseStorePayload(raw);
+          const tmpPath = `${DB_PATH}.${crypto.randomUUID()}.tmp`;
+          await fs.promises.writeFile(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
+          await fs.promises.rename(tmpPath, DB_PATH);
+        }
+      }
+
+      if (res.ETag) {
+        lastStoreETag = res.ETag;
+      }
+      lastStoreSyncAt = Date.now();
+      lastStoreErrorAt = 0;
+      lastLoggedSyncErrorKey = '';
+      return 'updated';
+    } catch (err) {
+      const meta = getS3ErrorMeta(err);
+      if (meta.httpStatusCode === 304 || meta.name === 'NotModified') {
+        lastStoreSyncAt = Date.now();
+        lastStoreErrorAt = 0;
+        lastLoggedSyncErrorKey = '';
+        return 'not_modified';
+      }
+      if (meta.name === 'NoSuchKey' || meta.httpStatusCode === 404) {
+        lastStoreETag = null;
+        lastStoreSyncAt = Date.now();
+        lastStoreErrorAt = 0;
+        lastLoggedSyncErrorKey = '';
+        return 'missing';
+      }
+      const errNow = Date.now();
+      lastStoreErrorAt = errNow;
+      if (meta.httpStatusCode === 403) {
+        lastStoreETag = null;
+      }
+      const safeMessage = getSafeS3ErrorMessage(err);
+      const errorKey = `${meta.name}:${meta.code}:${meta.httpStatusCode ?? ''}:${safeMessage}`;
+      if (
+        errorKey !== lastLoggedSyncErrorKey ||
+        errNow - lastLoggedSyncErrorAt >= STORE_SYNC_ERROR_LOG_COOLDOWN_MS
+      ) {
+        lastLoggedSyncErrorKey = errorKey;
+        lastLoggedSyncErrorAt = errNow;
+        console.error(
+          'Failed to sync remote vault store from S3; using current store state.',
+          JSON.stringify({
+            ...meta,
+            message: safeMessage || undefined,
+            endpoint: s3Storage.endpointHost,
+            region: s3Storage.region,
+            bucket: s3Storage.bucket,
+            key: S3_STORE_KEY,
+          }),
+        );
+      }
+      return 'error';
+    } finally {
+      activeSyncPromise = null;
+    }
+  };
+
+  activeSyncPromise = runSync();
+  return activeSyncPromise;
+}
 
 async function initStore(): Promise<void> {
   if (!s3Storage) return;
-  try {
-    const res = await s3Storage.client.send(
-      new GetObjectCommand({
-        Bucket: s3Storage.bucket,
-        Key: S3_STORE_KEY,
-      }),
-      { abortSignal: AbortSignal.timeout(10_000) },
-    );
-    const raw = await streamToUtf8(res.Body);
-    if (raw.trim()) {
-      store = parseStorePayload(raw);
-      const tmpPath = `${DB_PATH}.${crypto.randomUUID()}.tmp`;
-      await fs.promises.writeFile(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
-      await fs.promises.rename(tmpPath, DB_PATH);
+  const result = await syncStoreFromS3(true);
+  if (result === 'missing') {
+    try {
+      await persistStore();
+    } catch (persistErr) {
+      console.error(
+        'Failed to initialize remote vault store in S3; server continuing with local store.',
+        JSON.stringify(getS3ErrorMeta(persistErr)),
+      );
     }
-  } catch (err) {
-    const meta = getS3ErrorMeta(err);
-    if (meta.name === 'NoSuchKey' || meta.httpStatusCode === 404) {
-      try {
-        await persistStore();
-      } catch (persistErr) {
-        console.error(
-          'Failed to initialize remote vault store in S3; server continuing with local store.',
-          getS3ErrorMeta(persistErr),
-        );
-      }
-      return;
-    }
-    console.error(
-      'Failed to load remote vault store from S3; using current store state.',
-      meta,
-    );
   }
 }
 
 function persistStore(): Promise<void> {
+  storeWriteVersion += 1;
   const snapshot = JSON.stringify(store, null, 2);
   const nextWrite = writeChain
     .catch(() => {})
@@ -484,7 +596,7 @@ function persistStore(): Promise<void> {
       await fs.promises.rename(tmpPath, DB_PATH);
 
       if (s3Storage) {
-        await s3Storage.client.send(
+        const putRes = await s3Storage.client.send(
           new PutObjectCommand({
             Bucket: s3Storage.bucket,
             Key: S3_STORE_KEY,
@@ -492,6 +604,12 @@ function persistStore(): Promise<void> {
             ContentType: 'application/json; charset=utf-8',
           }),
         );
+        if (putRes.ETag) {
+          lastStoreETag = putRes.ETag;
+        }
+        lastStoreSyncAt = Date.now();
+        lastStoreErrorAt = 0;
+        lastLoggedSyncErrorKey = '';
       }
     });
   writeChain = nextWrite;
@@ -842,6 +960,20 @@ async function sendFileStream(
         return;
       }
       if (errName !== 'NoSuchKey' && httpStatus !== 404) {
+        const meta = getS3ErrorMeta(err);
+        const safeMsg = getSafeS3ErrorMessage(err);
+        if (httpStatus === 403 && /cap|bandwidth|quota/i.test(safeMsg)) {
+          res.status(503).json({
+            error: 'Quota de téléchargement Backblaze B2 temporairement atteint.',
+          });
+          return;
+        }
+        if (httpStatus === 403 || /AccessDenied/i.test(`${meta.name} ${meta.code}`)) {
+          res.status(403).json({
+            error: 'Lecture refusée par le stockage cloud (vérifiez les droits Read sur la clé Backblaze B2).',
+          });
+          return;
+        }
         res.status(502).json({ error: 'Stockage cloud temporairement indisponible.' });
         return;
       }
@@ -932,7 +1064,8 @@ async function startServer() {
   // OWNER VAULT ROUTES (Protected by Firebase ID Token)
   // =========================================================================
 
-  app.get('/api/vault/settings', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/vault/settings', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    await syncStoreFromS3();
     const uid = req.authUid!;
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.json({
@@ -957,6 +1090,8 @@ async function startServer() {
       res.status(400).json({ error: 'Paramètre antiCapture invalide.' });
       return;
     }
+
+    await syncStoreFromS3(true);
 
     const nextAllowDownloads = hasAllowDownloads
       ? (req.body.allowDownloads as boolean)
@@ -993,7 +1128,8 @@ async function startServer() {
     });
   });
 
-  app.get('/api/vault/files', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/vault/files', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    await syncStoreFromS3();
     const uid = req.authUid!;
     const now = Date.now();
     const ownerFiles = store.files
@@ -1082,9 +1218,12 @@ async function startServer() {
             blobName,
             createdAt: nowIso,
           };
-          store.files.push(record);
           created.push(record);
         }
+
+        // Pull latest store.json right before committing so slow uploads never overwrite concurrent changes
+        await syncStoreFromS3(true);
+        store.files.push(...created);
 
         failedStage = 'persist_store';
         await persistStore();
@@ -1152,6 +1291,7 @@ async function startServer() {
   );
 
   app.patch('/api/vault/files/:fileId', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    await syncStoreFromS3(true);
     const uid = req.authUid!;
     const file = store.files.find((f) => f.id === req.params.fileId && f.ownerUid === uid);
     if (!file) {
@@ -1197,6 +1337,7 @@ async function startServer() {
   });
 
   app.delete('/api/vault/files/:fileId', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    await syncStoreFromS3(true);
     const uid = req.authUid!;
     const index = store.files.findIndex((f) => f.id === req.params.fileId && f.ownerUid === uid);
     if (index === -1) {
@@ -1277,6 +1418,7 @@ async function startServer() {
       return;
     }
 
+    await syncStoreFromS3();
     const file = store.files.find((f) => f.id === fileId && f.ownerUid === uid);
     if (!file) {
       res.status(404).json({ error: 'Fichier introuvable.' });
@@ -1295,7 +1437,8 @@ async function startServer() {
   });
 
   // Share link management (Owner)
-  app.get('/api/vault/shares', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/vault/shares', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    await syncStoreFromS3();
     const uid = req.authUid!;
     const ownerFilesCount = store.files.filter((f) => f.ownerUid === uid).length;
     const shares = store.shares
@@ -1363,6 +1506,7 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
 
+    await syncStoreFromS3(true);
     store.shares.push(share);
     try {
       await persistStore();
@@ -1396,6 +1540,7 @@ async function startServer() {
   });
 
   app.patch('/api/vault/shares/:shareId', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    await syncStoreFromS3(true);
     const uid = req.authUid!;
     const share = store.shares.find((s) => s.id === req.params.shareId && s.ownerUid === uid);
     if (!share) {
@@ -1465,6 +1610,7 @@ async function startServer() {
   });
 
   app.delete('/api/vault/shares/:shareId', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    await syncStoreFromS3(true);
     const uid = req.authUid!;
     const idx = store.shares.findIndex((s) => s.id === req.params.shareId && s.ownerUid === uid);
     if (idx === -1) {
@@ -1488,7 +1634,8 @@ async function startServer() {
   // PUBLIC SHARE UNLOCK & VISITOR ROUTES (Strictly PIN / Password Gated)
   // =========================================================================
 
-  app.get('/api/share/:slug/info', (req, res) => {
+  app.get('/api/share/:slug/info', async (req, res) => {
+    await syncStoreFromS3();
     const slug = req.params.slug;
     const share = store.shares.find((s) => s.slug === slug);
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
@@ -1528,6 +1675,7 @@ async function startServer() {
       return;
     }
 
+    await syncStoreFromS3(true);
     const share = store.shares.find((s) => s.slug === slug);
     if (!share) {
       res.status(404).json({ error: 'Lien de partage introuvable.' });
@@ -1593,7 +1741,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/share/:slug/files', (req, res) => {
+  app.get('/api/share/:slug/files', async (req, res) => {
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     const slug = req.params.slug;
     const header = req.headers.authorization;
@@ -1605,6 +1753,7 @@ async function startServer() {
       return;
     }
 
+    await syncStoreFromS3();
     const share = store.shares.find((s) => s.slug === slug && s.id === payload.shareId);
     if (
       !share ||
@@ -1677,6 +1826,7 @@ async function startServer() {
       return;
     }
 
+    await syncStoreFromS3();
     const share = store.shares.find((s) => s.slug === slug && s.id === authorizedShareId);
     if (
       !share ||
