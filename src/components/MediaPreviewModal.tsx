@@ -199,6 +199,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const [reportSending, setReportSending] = useState(false);
   const [reportSent, setReportSent] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const lastSavedTimeRef = useRef<number>(0);
@@ -206,6 +207,28 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const isSeekingRef = useRef<boolean>(false);
   const lastTapRef = useRef<{ side: 'left' | 'right'; at: number } | null>(null);
   const { shieldActive, captureNoticeActive, dismissShield } = useAntiCapture(antiCapture);
+
+  const handleTogglePlay = () => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (el.paused) {
+      void el.play().catch(() => {});
+      setIsPlaying(true);
+    } else {
+      el.pause();
+      setIsPlaying(false);
+    }
+  };
+
+  const handleToggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      viewportRef.current?.requestFullscreen?.().catch(() => {});
+      setImmersiveMode(true);
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+      setImmersiveMode(false);
+    }
+  };
 
   const adjacent = useMemo(() => {
     if (!item) return null;
@@ -657,7 +680,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
             <button
               type="button"
-              onClick={() => setImmersiveMode(true)}
+              onClick={handleToggleFullscreen}
               aria-label="Mode plein écran"
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
@@ -730,8 +753,18 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
         )}
 
         {item.previewKind === 'embed' ? (
-          <div className="w-full h-full flex flex-col items-center justify-center p-3 sm:p-6 gap-3 overflow-hidden">
-            <div className="relative flex-1 min-h-0 w-full max-w-5xl rounded-xl overflow-hidden border border-slate-800 bg-black">
+          <div className="w-full h-full flex flex-col items-center justify-center p-0 sm:p-3 gap-2 overflow-hidden bg-black">
+            <div className="relative flex-1 min-h-0 w-full rounded-none sm:rounded-xl overflow-hidden border-0 sm:border border-slate-800 bg-black">
+              {item.sourceType === 'gdrive' && (
+                <div
+                  className="absolute top-0 right-0 w-28 h-16 z-30 cursor-default"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                  }}
+                  title="Sécurité de lecture"
+                />
+              )}
               <iframe
                 key={`${item.id}-${retryToken}`}
                 src={item.externalEmbedUrl || item.inlineUrl}
@@ -742,22 +775,11 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 className="w-full h-full border-0 bg-black"
               />
             </div>
-            <div className="w-full max-w-5xl flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl shrink-0">
+            <div className="w-full flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-900 border-t sm:border border-slate-800 rounded-none sm:rounded-xl shrink-0">
               <div className="flex items-center gap-2 text-xs text-slate-300 min-w-0">
                 <span className="px-2 py-0.5 text-[10px] font-semibold bg-blue-600/25 text-blue-300 border border-blue-500/40 rounded shrink-0">
                   {formatFileSizeOrSource(item.size, item.sourceType)}
                 </span>
-                {item.externalUrl && (
-                  <a
-                    href={item.externalUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white underline truncate"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                    <span>Ouvrir la source</span>
-                  </a>
-                )}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
@@ -880,9 +902,9 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 ref={videoRef}
                 key={`${item.id}-${retryToken}`}
                 src={item.inlineUrl}
-                controls
                 controlsList={allowDownloads ? undefined : 'nodownload'}
                 disablePictureInPicture={antiCapture}
+                onClick={handleTogglePlay}
                 onContextMenu={
                   allowDownloads && !antiCapture ? undefined : (e) => e.preventDefault()
                 }
@@ -931,14 +953,17 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 }}
                 onPause={(e) => {
                   persistVideoPosition(e.currentTarget);
+                  setIsPlaying(false);
                 }}
                 onPlay={() => {
                   setVideoEnded(false);
                   setAutoNextCountdown(null);
+                  setIsPlaying(true);
                 }}
                 onEnded={(e) => {
                   persistVideoPosition(e.currentTarget, true);
                   setVideoEnded(true);
+                  setIsPlaying(false);
                   if (seriesNextIndex !== -1) {
                     setAutoNextCountdown(AUTO_NEXT_SECONDS);
                   } else {
@@ -952,7 +977,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 }}
                 playsInline
                 preload="metadata"
-                className="max-h-full max-w-full rounded-lg bg-black"
+                className="max-h-full max-w-full rounded-lg bg-black cursor-pointer"
               >
                 {subtitleUrl && (
                   <track
@@ -1137,6 +1162,19 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
               <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleTogglePlay}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors"
+                  title={isPlaying ? 'Pause' : 'Lecture'}
+                >
+                  {isPlaying ? (
+                    <span className="w-3.5 h-3.5 flex items-center justify-center font-bold">❚❚</span>
+                  ) : (
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                  )}
+                  <span>{isPlaying ? 'Pause' : 'Lecture'}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => handleSeekBy(-10)}
