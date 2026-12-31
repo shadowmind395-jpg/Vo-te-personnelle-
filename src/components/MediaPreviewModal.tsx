@@ -176,6 +176,8 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const [immersiveMode, setImmersiveMode] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [videoEnded, setVideoEnded] = useState(false);
+  const [videoCurrentTime, setVideoCurrentTime] = useState(0);
+  const [videoDuration, setVideoDuration] = useState(0);
   const [autoNextCountdown, setAutoNextCountdown] = useState<number | null>(null);
   const [resumedNotice, setResumedNotice] = useState<string | null>(null);
   const [readingTone, setReadingTone] = useState<'normal' | 'dim' | 'sepia'>('normal');
@@ -193,6 +195,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const lastSavedTimeRef = useRef<number>(0);
   const restoredForIdRef = useRef<string | null>(null);
+  const isSeekingRef = useRef<boolean>(false);
   const lastTapRef = useRef<{ side: 'left' | 'right'; at: number } | null>(null);
   const { shieldActive, captureNoticeActive, dismissShield } = useAntiCapture(antiCapture);
 
@@ -344,8 +347,11 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     setTextError(null);
     setTextLoading(false);
     setVideoEnded(false);
+    setVideoCurrentTime(0);
+    setVideoDuration(0);
     setAutoNextCountdown(null);
     setResumedNotice(null);
+    isSeekingRef.current = false;
     lastSavedTimeRef.current = 0;
     restoredForIdRef.current = null;
     if (!item) return;
@@ -445,9 +451,23 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     const el = videoRef.current;
     if (!el) return;
     const maxTime = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
-    el.currentTime = Math.min(maxTime, Math.max(0, el.currentTime + deltaSeconds));
+    const nextTime = Math.min(maxTime, Math.max(0, el.currentTime + deltaSeconds));
+    el.currentTime = nextTime;
+    setVideoCurrentTime(nextTime);
     setVideoEnded(false);
     setAutoNextCountdown(null);
+  };
+
+  const handleSeekTo = (targetSeconds: number) => {
+    const el = videoRef.current;
+    if (!el || !Number.isFinite(targetSeconds)) return;
+    const maxTime = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : targetSeconds;
+    const clamped = Math.min(maxTime, Math.max(0, targetSeconds));
+    el.currentTime = clamped;
+    setVideoCurrentTime(clamped);
+    setVideoEnded(false);
+    setAutoNextCountdown(null);
+    persistVideoPosition(el);
   };
 
   const isScrollableReader =
@@ -807,6 +827,9 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                 onLoadedMetadata={(e) => {
                   const el = e.currentTarget;
                   el.playbackRate = playbackRate;
+                  if (Number.isFinite(el.duration) && el.duration > 0) {
+                    setVideoDuration(el.duration);
+                  }
                   if (restoredForIdRef.current !== item.id) {
                     restoredForIdRef.current = item.id;
                     const saved = getReadingProgress(item.id);
@@ -820,13 +843,26 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                       saved.currentTime / el.duration < 0.95
                     ) {
                       el.currentTime = saved.currentTime;
+                      setVideoCurrentTime(saved.currentTime);
                       lastSavedTimeRef.current = saved.currentTime;
                       setResumedNotice(`Repris à ${formatDuration(saved.currentTime)}`);
                     }
                   }
                 }}
+                onDurationChange={(e) => {
+                  const el = e.currentTarget;
+                  if (Number.isFinite(el.duration) && el.duration > 0) {
+                    setVideoDuration(el.duration);
+                  }
+                }}
                 onTimeUpdate={(e) => {
                   const el = e.currentTarget;
+                  if (!isSeekingRef.current) {
+                    setVideoCurrentTime(el.currentTime || 0);
+                  }
+                  if (Number.isFinite(el.duration) && el.duration > 0 && videoDuration !== el.duration) {
+                    setVideoDuration(el.duration);
+                  }
                   if (Math.abs(el.currentTime - lastSavedTimeRef.current) >= 3) {
                     persistVideoPosition(el);
                   }
@@ -991,8 +1027,53 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               )}
             </div>
 
-            {/* Advanced video control bar */}
-            <div className="w-full max-w-3xl flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl shrink-0">
+            {/* Advanced video control bar with direct seek scrubber */}
+            <div className="w-full max-w-3xl flex flex-col gap-2 px-3 py-2.5 bg-slate-900 border border-slate-800 rounded-xl shrink-0">
+              {videoDuration > 0 && (
+                <div className="flex items-center gap-2.5 w-full">
+                  <span className="text-[11px] font-mono text-slate-300 tabular-nums w-11 text-right shrink-0">
+                    {formatDuration(videoCurrentTime)}
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={videoDuration}
+                    step={0.5}
+                    value={Math.min(videoCurrentTime, videoDuration)}
+                    aria-label="Choisir la partie de la vidéo à regarder"
+                    onPointerDown={() => {
+                      isSeekingRef.current = true;
+                    }}
+                    onPointerUp={(e) => {
+                      isSeekingRef.current = false;
+                      handleSeekTo(Number(e.currentTarget.value));
+                    }}
+                    onPointerCancel={() => {
+                      isSeekingRef.current = false;
+                    }}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setVideoCurrentTime(val);
+                      const el = videoRef.current;
+                      if (el && Number.isFinite(val)) {
+                        const maxTime =
+                          Number.isFinite(el.duration) && el.duration > 0
+                            ? el.duration
+                            : val;
+                        el.currentTime = Math.min(maxTime, Math.max(0, val));
+                        setVideoEnded(false);
+                        setAutoNextCountdown(null);
+                      }
+                    }}
+                    className="flex-1 h-2 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-blue-500"
+                  />
+                  <span className="text-[11px] font-mono text-slate-400 tabular-nums w-11 shrink-0">
+                    {formatDuration(videoDuration)}
+                  </span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -1085,6 +1166,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                   <span>Ép. suiv.</span>
                   <ChevronRight className="w-3.5 h-3.5" />
                 </button>
+              </div>
               </div>
             </div>
           </div>

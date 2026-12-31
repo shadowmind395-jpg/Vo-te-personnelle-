@@ -47,9 +47,11 @@ import {
   toggleFavoriteSeries,
 } from '../utils/favorites';
 import {
+  clearInProgressReadingProgress,
   getAllReadingProgress,
   hasInProgressState,
   isItemCompleted,
+  removeReadingProgress,
   type ReadingProgressEntry,
 } from '../utils/readingProgress';
 import { groupIntoSeries, type SeriesGroup } from '../utils/series';
@@ -1259,10 +1261,21 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             {/* Reprendre la lecture shelf */}
             {resumeItems.length > 0 && (
               <section>
-                <h2 className="text-sm font-bold text-slate-900 mb-3 flex items-center gap-2">
-                  <Play className="w-4 h-4 text-blue-600 fill-current" />
-                  <span>Reprendre la lecture</span>
-                </h2>
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <Play className="w-4 h-4 text-blue-600 fill-current" />
+                    <span>Reprendre la lecture</span>
+                  </h2>
+                  {resumeItems.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setProgressMap(clearInProgressReadingProgress())}
+                      className="text-xs font-medium text-slate-500 hover:text-red-600 transition-colors"
+                    >
+                      Tout effacer
+                    </button>
+                  )}
+                </div>
                 <div className="flex gap-3 overflow-x-auto pb-2 -mx-1 px-1">
                   {resumeItems.map((file) => {
                     const prog = progressMap[file.id];
@@ -1274,47 +1287,63 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                           : 0;
                     const idx = filteredFiles.findIndex((x) => x.id === file.id);
                     return (
-                      <button
+                      <div
                         key={file.id}
-                        type="button"
-                        onClick={() => {
-                          if (idx !== -1) {
-                            setPreviewIndex(idx);
-                          } else {
-                            setAdultFilter('all');
-                            setCategoryFilter('all');
-                            setFolderFilter('all');
-                            setSearchQuery('');
-                          }
-                        }}
-                        className="w-60 shrink-0 bg-white border border-slate-200 hover:border-blue-300 rounded-xl p-3.5 text-left transition-colors flex flex-col gap-2"
+                        className="relative w-60 shrink-0 bg-white border border-slate-200 hover:border-blue-300 rounded-xl transition-colors"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10px] font-semibold uppercase tracking-wide text-blue-700 bg-blue-50 px-2 py-0.5 rounded tabular-nums">
-                            {typeof prog?.currentTime === 'number' && prog.currentTime > 0
-                              ? `À ${formatDuration(prog.currentTime)}`
-                              : prog?.page
-                                ? `Page ${prog.page}`
-                                : 'En cours'}
-                          </span>
-                          {file.isAdult && (
-                            <span className="text-[10px] font-bold text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded">
-                              18+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setProgressMap(removeReadingProgress(file.id));
+                          }}
+                          aria-label={`Retirer ${file.originalName} de la reprise`}
+                          title="Retirer de la liste"
+                          className="absolute top-2 right-2 z-10 p-1 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (idx !== -1) {
+                              setPreviewIndex(idx);
+                            } else {
+                              setAdultFilter('all');
+                              setCategoryFilter('all');
+                              setFolderFilter('all');
+                              setSearchQuery('');
+                            }
+                          }}
+                          className="w-full p-3.5 pr-8 text-left flex flex-col gap-2"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span className="text-[10px] font-semibold uppercase tracking-wide text-blue-700 bg-blue-50 px-2 py-0.5 rounded tabular-nums">
+                              {typeof prog?.currentTime === 'number' && prog.currentTime > 0
+                                ? `À ${formatDuration(prog.currentTime)}`
+                                : prog?.page
+                                  ? `Page ${prog.page}`
+                                  : 'En cours'}
                             </span>
-                          )}
-                        </div>
-                        <p className="text-xs font-semibold text-slate-900 truncate">
-                          {file.originalName}
-                        </p>
-                        {pct > 0 && (
-                          <div className="h-1 w-full bg-slate-100 rounded-full overflow-hidden">
-                            <div
-                              className="h-full bg-blue-600 rounded-full"
-                              style={{ width: `${pct}%` }}
-                            />
+                            {file.isAdult && (
+                              <span className="text-[10px] font-bold text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded">
+                                18+
+                              </span>
+                            )}
                           </div>
-                        )}
-                      </button>
+                          <p className="text-xs font-semibold text-slate-900 truncate">
+                            {file.originalName}
+                          </p>
+                          {pct > 0 && (
+                            <div className="h-1 w-full bg-slate-100 rounded-full overflow-hidden">
+                              <div
+                                className="h-full bg-blue-600 rounded-full"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                          )}
+                        </button>
+                      </div>
                     );
                   })}
                 </div>

@@ -291,26 +291,48 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number }>({
 
         {/* Episode List */}
         <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-          {series.items.map((ep, idx) => {
-            const parsed = parseSeriesInfo(ep.originalName, ep.folder);
-            const prog = progressMap[ep.id];
-            const completed = isItemCompleted(prog);
-            const inProgress = hasInProgressState(prog);
-            const isNew = isNewFile(ep.createdAt);
-            const pct =
-              prog?.duration && prog.duration > 0 && typeof prog.currentTime === 'number'
-                ? Math.min(100, Math.round((prog.currentTime / prog.duration) * 100))
-                : prog?.totalPages && prog.totalPages > 0 && typeof prog.page === 'number'
-                  ? Math.min(100, Math.round((prog.page / prog.totalPages) * 100))
-                  : 0;
+          {(() => {
+            const parsedList = series.items.map((ep) => ({
+              ep,
+              parsed: parseSeriesInfo(ep.originalName, ep.folder),
+            }));
+            const seasonSet = new Set(
+              parsedList.map(({ parsed }) => parsed.seasonNumber).filter((s): s is number => s !== null),
+            );
+            const hasMultipleSeasons = seasonSet.size > 1;
+            let lastShownSeason: number | null = null;
 
-            return (
-              <button
-                key={ep.id}
-                type="button"
-                onClick={() => onSelectItem(ep)}
-                className="w-full px-5 py-3.5 flex items-center gap-3 hover:bg-slate-50 transition-colors text-left"
-              >
+            return parsedList.map(({ ep, parsed }, idx) => {
+              const effectiveSeason = hasMultipleSeasons ? (parsed.seasonNumber ?? 1) : null;
+              const showSeasonHeader =
+                hasMultipleSeasons && effectiveSeason !== null && effectiveSeason !== lastShownSeason;
+              if (showSeasonHeader) {
+                lastShownSeason = effectiveSeason;
+              }
+
+              const prog = progressMap[ep.id];
+              const completed = isItemCompleted(prog);
+              const inProgress = hasInProgressState(prog);
+              const isNew = isNewFile(ep.createdAt);
+              const pct =
+                prog?.duration && prog.duration > 0 && typeof prog.currentTime === 'number'
+                  ? Math.min(100, Math.round((prog.currentTime / prog.duration) * 100))
+                  : prog?.totalPages && prog.totalPages > 0 && typeof prog.page === 'number'
+                    ? Math.min(100, Math.round((prog.page / prog.totalPages) * 100))
+                    : 0;
+
+              return (
+                <React.Fragment key={ep.id}>
+                  {showSeasonHeader && effectiveSeason !== null && (
+                    <div className="sticky top-0 z-10 px-5 py-2 bg-slate-100/95 backdrop-blur-xs border-y border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                      Saison {effectiveSeason}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onSelectItem(ep)}
+                    className="w-full px-5 py-3.5 flex items-center gap-3 hover:bg-slate-50 transition-colors text-left"
+                  >
                 <div
                   className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 text-xs font-bold tabular-nums ${
                     ep.isLockedAdult
@@ -386,9 +408,11 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number }>({
                     <Film className="w-4 h-4 text-slate-400" />
                   )}
                 </div>
-              </button>
-            );
-          })}
+                </button>
+                </React.Fragment>
+              );
+            });
+          })()}
         </div>
       </div>
     </div>

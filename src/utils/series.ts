@@ -113,12 +113,17 @@ export function parseSeriesInfo(originalName: string, folder: string): ParsedSer
 
   const patterns: Array<{
     regex: RegExp;
-    kind: 'se' | 'ep' | 'ch' | 'tome' | 'vol' | 'part' | 'num';
+    kind: 'se' | 'es' | 'ep' | 'ch' | 'tome' | 'vol' | 'part' | 'num';
   }> = [
-    // S01E02 or S1 E2
+    // S01E02, S1 E2, S01E02VF
     {
-      regex: /^(.*?)(?:[\s\-–—._:|]+)?\bs(?:aison|eason)?\s*0*(\d{1,2})\s*[-._\s]*e(?:p(?:isode)?)?\s*0*(\d{1,4})(?:\b|[^0-9])/i,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\bs(?:aison|eason)?\s*0*(\d{1,2})\s*[-._\s]*e(?:p(?:isode)?)?\s*0*(\d{1,4})(?:\b|vf|vostfr|[^0-9])/i,
       kind: 'se',
+    },
+    // E01 S1, E2 S2, E3 S2VF, Ép 4 Saison 2
+    {
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:[eé]pisode|[eé]p|ep|e)\s*\.?\s*0*(\d{1,4})\s*[-._\s]+\bs(?:aison|eason)?\s*0*(\d{1,2})(?:\b|vf|vostfr|[^0-9])/i,
+      kind: 'es',
     },
     // ep 1, épisode 2, ep.03, E04
     {
@@ -178,6 +183,9 @@ export function parseSeriesInfo(originalName: string, folder: string): ParsedSer
     if (p.kind === 'se') {
       seasonNumber = parseInt(match[2], 10);
       episodeNumber = parseInt(match[3], 10);
+    } else if (p.kind === 'es') {
+      episodeNumber = parseInt(match[2], 10);
+      seasonNumber = parseInt(match[3], 10);
     } else {
       episodeNumber = parseInt(match[2], 10);
     }
@@ -202,7 +210,7 @@ export function parseSeriesInfo(originalName: string, folder: string): ParsedSer
     }
 
     let episodeLabel = `Ép. ${episodeNumber}`;
-    if (p.kind === 'se' && seasonNumber !== null) {
+    if ((p.kind === 'se' || p.kind === 'es') && seasonNumber !== null) {
       episodeLabel = `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`;
     } else if (p.kind === 'ch') {
       episodeLabel = `Ch. ${episodeNumber}`;
@@ -351,8 +359,10 @@ export function compareEpisodes(
   const pa = extractSortNumber(a, baseSeriesKey);
   const pb = extractSortNumber(b, baseSeriesKey);
 
-  if (pa.season !== null && pb.season !== null && pa.season !== pb.season) {
-    return pa.season - pb.season;
+  if (pa.season !== null || pb.season !== null) {
+    const sa = pa.season ?? 1;
+    const sb = pb.season ?? 1;
+    if (sa !== sb) return sa - sb;
   }
   if (pa.episode !== null && pb.episode !== null && pa.episode !== pb.episode) {
     return pa.episode - pb.episode;

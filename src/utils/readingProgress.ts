@@ -48,6 +48,37 @@ export function saveReadingProgress(
   return next;
 }
 
+export function removeReadingProgress(
+  fileId: string,
+): Record<string, ReadingProgressEntry> {
+  const all = getAllReadingProgress();
+  if (!(fileId in all)) return all;
+  const next = { ...all };
+  delete next[fileId];
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
+}
+
+export function clearInProgressReadingProgress(): Record<string, ReadingProgressEntry> {
+  const all = getAllReadingProgress();
+  const next: Record<string, ReadingProgressEntry> = {};
+  for (const [id, entry] of Object.entries(all)) {
+    if (!hasInProgressState(entry)) {
+      next[id] = entry;
+    }
+  }
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
+}
+
 export function isItemCompleted(entry: ReadingProgressEntry | null | undefined): boolean {
   if (!entry) return false;
   if (entry.completed) return true;
