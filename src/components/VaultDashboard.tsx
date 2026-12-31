@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  AlertTriangle,
   BookOpen,
   Check,
   CheckCircle2,
@@ -13,6 +14,7 @@ import {
   Film,
   FolderInput,
   FolderPlus,
+  HardDrive,
   Heart,
   KeyRound,
   Layers,
@@ -20,6 +22,7 @@ import {
   List,
   Lock,
   LogOut,
+  Minimize2,
   Music,
   PauseCircle,
   Pencil,
@@ -54,7 +57,20 @@ import {
   removeReadingProgress,
   type ReadingProgressEntry,
 } from '../utils/readingProgress';
+import {
+  formatFileSizeOrSource,
+  resolveItemPreviewUrls,
+} from '../utils/externalLinks';
+import {
+  COMPRESSION_PRESETS,
+  compressFileForUpload,
+  getSavedCompressionMode,
+  isCompressibleVaultFile,
+  saveCompressionMode,
+  type CompressionMode,
+} from '../utils/compress';
 import { groupIntoSeries, type SeriesGroup } from '../utils/series';
+import { ExternalLinkModal } from './ExternalLinkModal';
 import { MediaPreviewModal, type PreviewableItem } from './MediaPreviewModal';
 import { PWAInstallButton } from './PWAInstallButton';
 import { SeriesModal } from './SeriesModal';
@@ -68,6 +84,7 @@ import type {
   LockType,
   SeriesMetaMap,
   ShareLink,
+  StorageSummary,
   VaultFile,
   VaultProfile,
 } from '../types';
@@ -103,13 +120,23 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   const [uploadFolder, setUploadFolder] = useState('Général');
   const [customFolder, setCustomFolder] = useState('');
   const [uploadIsAdult, setUploadIsAdult] = useState(false);
+  const [uploadCategory, setUploadCategory] = useState<'auto' | 'video' | 'webtoon' | 'manga'>('auto');
+  const [showExternalModal, setShowExternalModal] = useState(false);
+  const [storageSummary, setStorageSummary] = useState<StorageSummary | null>(null);
+  const [compressionMode, setCompressionMode] = useState<CompressionMode>(() =>
+    getSavedCompressionMode(),
+  );
+  const [optimizeNotice, setOptimizeNotice] = useState<string | null>(null);
+  const [optimizingFileId, setOptimizingFileId] = useState<string | null>(null);
+  const [batchOptimizing, setBatchOptimizing] = useState(false);
+  const cancelBatchOptimizeRef = useRef(false);
 
   // Filters & view
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | FileCategory>('all');
   const [adultFilter, setAdultFilter] = useState<'all' | 'standard' | 'adult'>('all');
   const [folderFilter, setFolderFilter] = useState<string>('all');
-  const [sortOrder, setSortOrder] = useState<'recent' | 'natural'>('recent');
+  const [sortOrder, setSortOrder] = useState<'recent' | 'natural' | 'size'>('recent');
   const [viewMode, setViewMode] = useState<'grid' | 'list' | 'series'>('grid');
   const [activeSeriesKey, setActiveSeriesKey] = useState<string | null>(null);
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
@@ -118,6 +145,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     getFavoriteSeriesKeys(),
   );
   const [onlyFavorites, setOnlyFavorites] = useState(false);
+  const [onlyDuplicates, setOnlyDuplicates] = useState(false);
 
   // Series/Folder move modal
   const [moveModalState, setMoveModalState] = useState<{
@@ -126,14 +154,15 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     targetFolder: string;
   }>({ open: false, fileIds: [], targetFolder: 'Général' });
 
-  // File rename modal
+  // File rename / edit modal
   const [renameModalState, setRenameModalState] = useState<{
     open: boolean;
     file: VaultFile | null;
     baseName: string;
     extension: string;
+    category: FileCategory;
     saving: boolean;
-  }>({ open: false, file: null, baseName: '', extension: '', saving: false });
+  }>({ open: false, file: null, baseName: '', extension: '', category: 'other', saving: false });
 
   // Reading progress bookmarks
   const [progressMap, setProgressMap] = useState<
@@ -165,6 +194,8 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   const [togglingAntiCapture, setTogglingAntiCapture] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileSavedMsg, setProfileSavedMsg] = useState<string | null>(null);
+  const [isAdminAccount, setIsAdminAccount] = useState(false);
+  const [brandNameInput, setBrandNameInput] = useState('MythosPanel');
 
   // 18+ secondary lock settings
   const [adultSettings, setAdultSettings] = useState<AdultSettingsSummary>({
@@ -215,8 +246,17 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
 
       setFiles(Array.isArray(filesData.files) ? filesData.files : []);
       setShares(Array.isArray(sharesData.shares) ? sharesData.shares : []);
+      if (filesData.storage && typeof filesData.storage === 'object') {
+        setStorageSummary(filesData.storage as StorageSummary);
+      }
       if (filesData.seriesMeta && typeof filesData.seriesMeta === 'object') {
         setSeriesMeta(filesData.seriesMeta as SeriesMetaMap);
+      }
+      if (typeof filesData.isAdmin === 'boolean') {
+        setIsAdminAccount(filesData.isAdmin);
+      }
+      if (typeof filesData.brandName === 'string' && filesData.brandName.trim()) {
+        setBrandNameInput(filesData.brandName.trim());
       }
       if (filesData.adultSettings) {
         const meta = filesData.adultSettings as AdultSettingsSummary;
@@ -283,6 +323,9 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         const formData = new FormData();
         formData.append('folder', targetFolder);
         formData.append('isAdult', uploadIsAdult ? 'true' : 'false');
+        if (uploadCategory !== 'auto') {
+          formData.append('category', uploadCategory);
+        }
         formData.append('files', file);
 
         const labelPrefix = total > 1 ? `(${index + 1}/${total}) ` : '';
@@ -303,17 +346,21 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         };
 
         xhr.onload = () => {
-          let parsed: { error?: string; files?: VaultFile[] } | null = null;
+          let parsed: { error?: string; files?: VaultFile[]; storage?: StorageSummary } | null = null;
           try {
             parsed = JSON.parse(xhr.responseText || '{}') as {
               error?: string;
               files?: VaultFile[];
+              storage?: StorageSummary;
             };
           } catch {
             parsed = null;
           }
 
           if (xhr.status >= 200 && xhr.status < 300) {
+            if (parsed?.storage && typeof parsed.storage === 'object') {
+              setStorageSummary(parsed.storage);
+            }
             resolve({
               ok: true,
               files: Array.isArray(parsed?.files) ? parsed.files : [],
@@ -365,11 +412,36 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
 
     try {
       let uploadedAny = false;
+      let totalSavedBytes = 0;
+      let compressedCount = 0;
+      const existingB2Names = new Set(
+        files
+          .filter((f) => f.sourceType !== 'gdrive' && f.sourceType !== 'external')
+          .map((f) => f.originalName.trim().toLowerCase()),
+      );
+      const duplicateUploadNames: string[] = [];
       const errors: string[] = [];
+      setOptimizeNotice(null);
 
       for (let i = 0; i < items.length; i++) {
+        const rawFile = items[i];
+        const prefix = total > 1 ? `(${i + 1}/${total}) ` : '';
+        if (existingB2Names.has(rawFile.name.trim().toLowerCase())) {
+          duplicateUploadNames.push(rawFile.name);
+        }
+
+        const compressedResult = await compressFileForUpload(
+          rawFile,
+          compressionMode,
+          (label) => setUploadProgress(`${prefix}${label}`),
+        );
+        if (compressedResult.compressed) {
+          totalSavedBytes += compressedResult.savedBytes;
+          compressedCount += 1;
+        }
+
         const token = await getIdToken();
-        const result = await uploadSingle(items[i], token, i);
+        const result = await uploadSingle(compressedResult.file, token, i);
         if (result.ok) {
           uploadedAny = true;
           if (result.files.length > 0) {
@@ -378,6 +450,21 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         } else {
           errors.push(result.error);
         }
+      }
+
+      const noticeParts: string[] = [];
+      if (totalSavedBytes > 0) {
+        noticeParts.push(
+          `Optimisé : -${formatBytes(totalSavedBytes)} économisés sur ${compressedCount} fichier${compressedCount > 1 ? 's' : ''}`,
+        );
+      }
+      if (duplicateUploadNames.length > 0) {
+        noticeParts.push(
+          `${duplicateUploadNames.length} doublon${duplicateUploadNames.length > 1 ? 's' : ''} potentiel${duplicateUploadNames.length > 1 ? 's' : ''} détecté${duplicateUploadNames.length > 1 ? 's' : ''}`,
+        );
+      }
+      if (noticeParts.length > 0) {
+        setOptimizeNotice(noticeParts.join(' · '));
       }
 
       if (errors.length > 0) {
@@ -394,6 +481,162 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       setUploading(false);
       setUploadProgress(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleOptimizeExistingFile = async (
+    file: VaultFile,
+    options?: { silent?: boolean; forceMode?: Exclude<CompressionMode, 'off'> },
+  ): Promise<{ status: 'optimized' | 'already' | 'skipped' | 'error'; savedBytes: number }> => {
+    if (!isCompressibleVaultFile(file)) {
+      return { status: 'skipped', savedBytes: 0 };
+    }
+    const effectiveMode =
+      options?.forceMode || (compressionMode === 'off' ? 'balanced' : compressionMode);
+    setOptimizingFileId(file.id);
+    if (!options?.silent) {
+      setErrorMsg(null);
+      setOptimizeNotice(null);
+    }
+
+    try {
+      const contentUrl = `/api/vault/files/${encodeURIComponent(file.id)}/content?st=${encodeURIComponent(file.streamToken || '')}&proxy=1`;
+      const fetchRes = await fetch(contentUrl);
+      if (!fetchRes.ok) {
+        throw new Error('Impossible de télécharger le fichier à optimiser.');
+      }
+      const blob = await fetchRes.blob();
+      const sourceFile = new File([blob], file.originalName, {
+        type: file.mimeType || blob.type,
+      });
+      const result = await compressFileForUpload(
+        sourceFile,
+        effectiveMode,
+        (label) => setUploadProgress(label),
+        true,
+      );
+
+      if (!result.compressed) {
+        if (!options?.silent) {
+          setOptimizeNotice(`« ${file.originalName} » est déjà optimisé (aucun gain supplémentaire).`);
+        }
+        return { status: 'already', savedBytes: 0 };
+      }
+
+      setUploadProgress(`Remplacement de ${file.originalName}...`);
+      const token = await getIdToken();
+      const formData = new FormData();
+      formData.append('file', result.file);
+
+      const replaceRes = await fetch(
+        `/api/vault/files/${encodeURIComponent(file.id)}/replace`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: formData,
+        },
+      );
+      const data = await replaceRes.json().catch(() => ({}));
+      if (!replaceRes.ok || !data.file) {
+        throw new Error(data.error || 'Échec du remplacement du fichier optimisé.');
+      }
+
+      setFiles((prev) =>
+        prev.map((f) => (f.id === file.id ? (data.file as VaultFile) : f)),
+      );
+      if (data.storage && typeof data.storage === 'object') {
+        setStorageSummary(data.storage as StorageSummary);
+      }
+      const savedBytes =
+        typeof data.savedBytes === 'number' && data.savedBytes > 0
+          ? data.savedBytes
+          : result.savedBytes;
+
+      if (!options?.silent) {
+        setOptimizeNotice(
+          `« ${file.originalName} » optimisé : -${formatBytes(savedBytes)} libérés.`,
+        );
+      }
+      return { status: 'optimized', savedBytes };
+    } catch (err) {
+      if (!options?.silent) {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : `Impossible d’optimiser ${file.originalName}.`,
+        );
+      }
+      return { status: 'error', savedBytes: 0 };
+    } finally {
+      setOptimizingFileId(null);
+      if (!options?.silent) {
+        setUploadProgress(null);
+      }
+    }
+  };
+
+  const handleBatchOptimize = async () => {
+    if (batchOptimizing) {
+      cancelBatchOptimizeRef.current = true;
+      return;
+    }
+    const candidates = files
+      .filter((f) => isCompressibleVaultFile(f))
+      .sort((a, b) => b.size - a.size);
+    if (candidates.length === 0) return;
+
+    cancelBatchOptimizeRef.current = false;
+    setBatchOptimizing(true);
+    setErrorMsg(null);
+    setOptimizeNotice(null);
+
+    const effectiveMode = compressionMode === 'off' ? 'balanced' : compressionMode;
+    let optimizedCount = 0;
+    let alreadyCount = 0;
+    let errorCount = 0;
+    let totalSavedBytes = 0;
+
+    try {
+      for (let i = 0; i < candidates.length; i++) {
+        if (cancelBatchOptimizeRef.current) break;
+        const target = candidates[i];
+        setUploadProgress(
+          `Optimisation ${i + 1}/${candidates.length} : ${target.originalName}...`,
+        );
+        const outcome = await handleOptimizeExistingFile(target, {
+          silent: true,
+          forceMode: effectiveMode,
+        });
+        if (outcome.status === 'optimized') {
+          optimizedCount += 1;
+          totalSavedBytes += outcome.savedBytes;
+        } else if (outcome.status === 'already') {
+          alreadyCount += 1;
+        } else if (outcome.status === 'error') {
+          errorCount += 1;
+        }
+      }
+
+      const summaryParts: string[] = [];
+      if (cancelBatchOptimizeRef.current) summaryParts.push('Arrêté');
+      if (optimizedCount > 0) {
+        summaryParts.push(
+          `${optimizedCount} optimisé${optimizedCount > 1 ? 's' : ''} (-${formatBytes(totalSavedBytes)} libérés)`,
+        );
+      } else {
+        summaryParts.push('Aucun gain supplémentaire trouvé');
+      }
+      if (alreadyCount > 0) {
+        summaryParts.push(`${alreadyCount} déjà compact${alreadyCount > 1 ? 's' : ''}`);
+      }
+      if (errorCount > 0) {
+        summaryParts.push(`${errorCount} erreur${errorCount > 1 ? 's' : ''}`);
+      }
+      setOptimizeNotice(summaryParts.join(' · '));
+    } finally {
+      setBatchOptimizing(false);
+      setUploadProgress(null);
+      cancelBatchOptimizeRef.current = false;
     }
   };
 
@@ -447,6 +690,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       file,
       baseName: hasExt ? file.originalName.slice(0, lastDot) : file.originalName,
       extension: hasExt ? file.originalName.slice(lastDot) : '',
+      category: file.category,
       saving: false,
     });
   };
@@ -473,7 +717,10 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ originalName: finalName }),
+        body: JSON.stringify({
+          originalName: finalName,
+          category: renameModalState.category,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.file) {
@@ -499,6 +746,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         file: null,
         baseName: '',
         extension: '',
+        category: 'other',
         saving: false,
       });
     } catch {
@@ -518,6 +766,9 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       if (!res.ok && res.status !== 404) {
         setErrorMsg(data.error || 'Impossible de supprimer le fichier.');
         return false;
+      }
+      if (data.storage && typeof data.storage === 'object') {
+        setStorageSummary(data.storage as StorageSummary);
       }
       setFiles((prev) => prev.filter((f) => f.id !== fileId));
       setSelectedFileIds((prev) => prev.filter((id) => id !== fileId));
@@ -709,6 +960,9 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
           body: JSON.stringify({
             allowDownloads: allowDownloadsInput,
             antiCapture: antiCaptureInput,
+            ...(isAdminAccount && brandNameInput.trim().length >= 2
+              ? { brandName: brandNameInput.trim() }
+              : {}),
           }),
         }),
         updateVaultProfile(user.uid, {
@@ -720,6 +974,10 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         }),
       ]);
       if (!res.ok) throw new Error('Erreur serveur');
+      const settingsJson = await res.json().catch(() => ({}));
+      if (typeof settingsJson.brandName === 'string' && settingsJson.brandName.trim()) {
+        setBrandNameInput(settingsJson.brandName.trim());
+      }
       onProfileUpdated(updated);
       setProfileSavedMsg('Paramètres enregistrés.');
       setTimeout(() => setProfileSavedMsg(null), 3000);
@@ -730,8 +988,40 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     }
   };
 
+  const handleBulkSetCategory = async (nextCategory: 'auto' | FileCategory) => {
+    if (selectedFileIds.length === 0) return;
+    setErrorMsg(null);
+    try {
+      const token = await getIdToken();
+      const updatedMap = new Map<string, FileCategory>();
+      await Promise.all(
+        selectedFileIds.map(async (id) => {
+          const res = await fetch(`/api/vault/files/${encodeURIComponent(id)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ category: nextCategory }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.file) throw new Error('Erreur type');
+          updatedMap.set(id, data.file.category as FileCategory);
+        }),
+      );
+      setFiles((prev) =>
+        prev.map((f) =>
+          updatedMap.has(f.id) ? { ...f, category: updatedMap.get(f.id)! } : f,
+        ),
+      );
+      setSelectedFileIds([]);
+    } catch {
+      setErrorMsg('Impossible de modifier le type de certains fichiers.');
+    }
+  };
+
   const availableFolders = useMemo(() => {
-    const set = new Set(['Général', 'Webtoons', 'Photos', 'Vidéos', 'Documents']);
+    const set = new Set(['Général', 'Animes', 'Webtoons', 'Mangas', 'Photos', 'Documents']);
     files.forEach((f) => set.add(f.folder));
     return Array.from(set);
   }, [files]);
@@ -906,8 +1196,44 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     [files],
   );
 
+  const compressibleFilesCount = useMemo(
+    () => files.filter((f) => isCompressibleVaultFile(f)).length,
+    [files],
+  );
+
+  const duplicateInfo = useMemo(() => {
+    const groups = new Map<string, VaultFile[]>();
+    for (const f of files) {
+      if (f.sourceType === 'gdrive' || f.sourceType === 'external') continue;
+      const key = f.originalName.trim().toLowerCase();
+      if (!key) continue;
+      const arr = groups.get(key) || [];
+      arr.push(f);
+      groups.set(key, arr);
+    }
+
+    const duplicateIds = new Set<string>();
+    let groupCount = 0;
+    let recoverableBytes = 0;
+
+    for (const arr of groups.values()) {
+      if (arr.length < 2) continue;
+      groupCount += 1;
+      const sorted = [...arr].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      for (const item of sorted) {
+        duplicateIds.add(item.id);
+      }
+      for (let i = 1; i < sorted.length; i++) {
+        recoverableBytes += Math.max(0, sorted[i].size || 0);
+      }
+    }
+
+    return { duplicateIds, groupCount, recoverableBytes };
+  }, [files]);
+
   const filteredFiles = useMemo(() => {
     const list = files.filter((f) => {
+      if (onlyDuplicates && !duplicateInfo.duplicateIds.has(f.id)) return false;
       if (
         activeTab === 'media' &&
         f.category !== 'photo' &&
@@ -930,8 +1256,21 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     if (sortOrder === 'natural') {
       return [...list].sort((a, b) => naturalCompare(a.originalName, b.originalName));
     }
+    if (sortOrder === 'size') {
+      return [...list].sort((a, b) => b.size - a.size);
+    }
     return [...list].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }, [files, activeTab, adultFilter, categoryFilter, folderFilter, searchQuery, sortOrder]);
+  }, [
+    files,
+    onlyDuplicates,
+    duplicateInfo,
+    activeTab,
+    adultFilter,
+    categoryFilter,
+    folderFilter,
+    searchQuery,
+    sortOrder,
+  ]);
 
   const seriesGroups: SeriesGroup<VaultFile>[] = useMemo(() => {
     const groups = groupIntoSeries(filteredFiles);
@@ -959,10 +1298,39 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       if (!fileId) return undefined;
       const found = files.find((f) => f.id === fileId && f.previewKind === 'image');
       if (!found) return undefined;
+      if ((found.sourceType === 'gdrive' || found.sourceType === 'external') && found.externalEmbedUrl) {
+        return found.externalEmbedUrl;
+      }
       return `/api/vault/files/${encodeURIComponent(found.id)}/content?st=${encodeURIComponent(found.streamToken || '')}`;
     },
     [files],
   );
+
+  const handleAddExternalLinks = async (payload: {
+    items: Array<{ title?: string; url: string; kind: string }>;
+    folder: string;
+    isAdult: boolean;
+  }) => {
+    const token = await getIdToken();
+    const res = await fetch('/api/vault/external', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Impossible d’ajouter ces liens.');
+    }
+    if (Array.isArray(data.files)) {
+      setFiles((prev) => [...(data.files as VaultFile[]), ...prev]);
+    }
+    if (data.storage && typeof data.storage === 'object') {
+      setStorageSummary(data.storage as StorageSummary);
+    }
+  };
 
   const handleToggleFavoriteSeries = (seriesKey: string) => {
     setFavoriteKeys(toggleFavoriteSeries(seriesKey));
@@ -1007,6 +1375,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     () =>
       filteredFiles.map((f) => {
         const base = `/api/vault/files/${encodeURIComponent(f.id)}/content?st=${encodeURIComponent(f.streamToken || '')}`;
+        const urls = resolveItemPreviewUrls(base, f);
         return {
           id: f.id,
           originalName: f.originalName,
@@ -1018,17 +1387,38 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
           canPreviewInline: f.canPreviewInline,
           previewKind: f.previewKind,
           isAdult: f.isAdult,
-          inlineUrl: base,
-          inlineTextUrl: `${base}&inline=text`,
-          downloadUrl: `${base}&download=1`,
+          sourceType: f.sourceType,
+          externalUrl: f.externalUrl,
+          externalEmbedUrl: f.externalEmbedUrl,
+          externalDownloadUrl: f.externalDownloadUrl,
+          ...urls,
         };
       }),
     [filteredFiles],
   );
 
   const totalStorageBytes = useMemo(
-    () => files.reduce((sum, f) => sum + f.size, 0),
-    [files],
+    () =>
+      storageSummary
+        ? storageSummary.b2UsedBytes
+        : files.reduce(
+            (sum, f) =>
+              f.sourceType === 'gdrive' || f.sourceType === 'external' ? sum : sum + f.size,
+            0,
+          ),
+    [files, storageSummary],
+  );
+  const b2QuotaBytes = storageSummary?.b2QuotaBytes ?? 10 * 1024 * 1024 * 1024;
+  const b2UsagePercent = Math.min(
+    100,
+    Math.round((totalStorageBytes / Math.max(1, b2QuotaBytes)) * 100),
+  );
+  const externalItemsCount = useMemo(
+    () =>
+      storageSummary
+        ? storageSummary.gdriveCount + storageSummary.externalCount
+        : files.filter((f) => f.sourceType === 'gdrive' || f.sourceType === 'external').length,
+    [files, storageSummary],
   );
 
   const activeSharesCount = useMemo(
@@ -1124,7 +1514,15 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 {files.length} fichier{files.length > 1 ? 's' : ''}
               </span>
               <span aria-hidden="true">·</span>
-              <span>{formatBytes(totalStorageBytes)} utilisés</span>
+              <span>
+                {formatBytes(totalStorageBytes)} / {formatBytes(b2QuotaBytes)} B2 ({b2UsagePercent}%)
+              </span>
+              {externalItemsCount > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{externalItemsCount} lien(s) Drive / externe</span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span>
                 {activeSharesCount} lien{activeSharesCount > 1 ? 's' : ''} actif
@@ -1231,6 +1629,44 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   </div>
                 )}
 
+                <select
+                  aria-label="Type de contenu à importer"
+                  value={uploadCategory}
+                  onChange={(e) =>
+                    setUploadCategory(
+                      e.target.value as 'auto' | 'video' | 'webtoon' | 'manga',
+                    )
+                  }
+                  disabled={uploading || batchOptimizing}
+                  className="px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 disabled:opacity-50"
+                >
+                  <option value="auto">Type : Auto</option>
+                  <option value="video">Anime</option>
+                  <option value="webtoon">Webtoon</option>
+                  <option value="manga">Manga</option>
+                </select>
+
+                <select
+                  aria-label="Compression automatique avant envoi"
+                  title="Compression WebP automatique dans le navigateur (images et webtoons .cbz/.zip)"
+                  value={compressionMode}
+                  onChange={(e) => {
+                    const next = e.target.value as CompressionMode;
+                    setCompressionMode(next);
+                    saveCompressionMode(next);
+                  }}
+                  disabled={uploading || batchOptimizing}
+                  className="px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 disabled:opacity-50"
+                >
+                  <option value="balanced">
+                    {COMPRESSION_PRESETS.balanced.label} (WebP)
+                  </option>
+                  <option value="eco">
+                    {COMPRESSION_PRESETS.eco.label} (WebP)
+                  </option>
+                  <option value="off">Original (sans comp.)</option>
+                </select>
+
                 <label
                   className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border cursor-pointer transition-colors whitespace-nowrap ${
                     uploadIsAdult
@@ -1249,14 +1685,131 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
 
                 <button
                   type="button"
+                  onClick={() => setShowExternalModal(true)}
+                  disabled={uploading || batchOptimizing}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+                >
+                  <HardDrive className="w-3.5 h-3.5" />
+                  <span>Lien / Drive</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  disabled={uploading}
+                  disabled={uploading || batchOptimizing}
                   className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
                 >
                   Choisir des fichiers
                 </button>
               </div>
             </div>
+
+            {/* Compact Backblaze B2 storage meter */}
+            <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-center gap-3 min-w-0 flex-1">
+                <span className="text-xs font-medium text-slate-700 whitespace-nowrap">
+                  Stockage B2 partagé
+                </span>
+                <div className="h-2 flex-1 max-w-xs bg-slate-100 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      b2UsagePercent >= 95
+                        ? 'bg-red-600'
+                        : b2UsagePercent >= 80
+                          ? 'bg-amber-500'
+                          : 'bg-blue-600'
+                    }`}
+                    style={{ width: `${b2UsagePercent}%` }}
+                  />
+                </div>
+                <span className="text-[11px] font-mono text-slate-600 tabular-nums whitespace-nowrap">
+                  {formatBytes(totalStorageBytes)} / {formatBytes(b2QuotaBytes)}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                  Drive / liens externes = 0 Go B2
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleBatchOptimize()}
+                  disabled={
+                    uploading ||
+                    (!batchOptimizing &&
+                      (Boolean(optimizingFileId) || compressibleFilesCount === 0))
+                  }
+                  title="Recompresser les images et webtoons .cbz/.zip existants sur Backblaze B2"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border transition-colors whitespace-nowrap disabled:opacity-45 ${
+                    batchOptimizing
+                      ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                      : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                  }`}
+                >
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  <span>
+                    {batchOptimizing
+                      ? 'Arrêter'
+                      : `Optimiser (${compressibleFilesCount})`}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {(batchOptimizing || Boolean(optimizingFileId)) && uploadProgress && !uploading && (
+              <div className="bg-blue-50 border border-blue-200 text-blue-800 text-xs rounded-xl px-4 py-2.5 flex items-center justify-between gap-2">
+                <span className="truncate font-medium">{uploadProgress}</span>
+              </div>
+            )}
+
+            {optimizeNotice && (
+              <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs rounded-xl px-4 py-2.5 flex items-center justify-between gap-2">
+                <span className="font-medium">{optimizeNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setOptimizeNotice(null)}
+                  aria-label="Fermer la notification"
+                  className="p-0.5 text-emerald-700 hover:text-emerald-950 rounded"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {duplicateInfo.groupCount > 0 && (
+              <div className="bg-amber-50 border border-amber-200 text-amber-900 text-xs rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span className="font-medium">
+                    {duplicateInfo.groupCount} groupe{duplicateInfo.groupCount > 1 ? 's' : ''} de doublons détecté{duplicateInfo.groupCount > 1 ? 's' : ''}
+                    {duplicateInfo.recoverableBytes > 0
+                      ? ` · ~${formatBytes(duplicateInfo.recoverableBytes)} récupérables sur B2`
+                      : ''}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onlyDuplicates) {
+                      setOnlyDuplicates(false);
+                    } else {
+                      setCategoryFilter('all');
+                      setAdultFilter('all');
+                      setFolderFilter('all');
+                      setSearchQuery('');
+                      setOnlyDuplicates(true);
+                      if (viewMode === 'series') setViewMode('list');
+                    }
+                  }}
+                  className={`px-3 py-1 text-[11px] font-semibold rounded-lg border transition-colors whitespace-nowrap ${
+                    onlyDuplicates
+                      ? 'bg-amber-600 text-white border-amber-600 hover:bg-amber-700'
+                      : 'bg-white text-amber-800 border-amber-300 hover:bg-amber-100'
+                  }`}
+                >
+                  {onlyDuplicates ? 'Tout afficher' : 'Voir les doublons'}
+                </button>
+              </div>
+            )}
 
             {/* Reprendre la lecture shelf */}
             {resumeItems.length > 0 && (
@@ -1358,9 +1911,10 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                     {(
                       [
                         ['all', 'Tous'],
+                        ['video', 'Animes'],
                         ['webtoon', 'Webtoons'],
+                        ['manga', 'Mangas'],
                         ['photo', 'Photos'],
-                        ['video', 'Vidéos'],
                         ['document', 'Documents'],
                         ['other', 'Autres'],
                       ] as const
@@ -1441,12 +1995,13 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   aria-label="Ordre de tri"
                   value={sortOrder}
                   onChange={(e) =>
-                    setSortOrder(e.target.value as 'recent' | 'natural')
+                    setSortOrder(e.target.value as 'recent' | 'natural' | 'size')
                   }
                   className="px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none"
                 >
                   <option value="recent">Plus récents</option>
                   <option value="natural">Chapitres (1 → 10)</option>
+                  <option value="size">Plus lourds</option>
                 </select>
 
                 <div className="relative flex-1 lg:w-56">
@@ -1529,6 +2084,23 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                     <FolderInput className="w-3.5 h-3.5" />
                     <span>Classer dans une série</span>
                   </button>
+                  <select
+                    aria-label="Définir le type pour la sélection"
+                    defaultValue=""
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) return;
+                      e.target.value = '';
+                      void handleBulkSetCategory(val as 'auto' | FileCategory);
+                    }}
+                    className="px-2.5 py-1.5 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 rounded-lg focus:outline-none"
+                  >
+                    <option value="">Définir le type...</option>
+                    <option value="video">Anime</option>
+                    <option value="webtoon">Webtoon</option>
+                    <option value="manga">Manga</option>
+                    <option value="auto">Auto (détection)</option>
+                  </select>
                   <button
                     type="button"
                     onClick={() => void handleBulkSetAdult(true)}
@@ -1782,8 +2354,13 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                           />
                         </label>
 
-                        {(isNew || file.isAdult || completed) && (
+                        {(isNew || file.isAdult || completed || duplicateInfo.duplicateIds.has(file.id)) && (
                           <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1">
+                            {duplicateInfo.duplicateIds.has(file.id) && (
+                              <span className="px-1.5 py-0.5 text-[10px] font-bold bg-amber-500 text-white rounded shadow-xs">
+                                Doublon
+                              </span>
+                            )}
                             {isNew && (
                               <span className="px-1.5 py-0.5 text-[10px] font-bold bg-blue-600 text-white rounded shadow-xs">
                                 Nouveau
@@ -1828,10 +2405,16 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                                 Archive Webtoon
                               </span>
                             </div>
-                          ) : file.previewKind === 'video' ? (
+                          ) : file.previewKind === 'video' || file.previewKind === 'embed' ? (
                             <div className="flex flex-col items-center gap-1.5 text-slate-600">
                               <Film className="w-8 h-8 text-blue-600" />
-                              <span className="text-xs font-medium">Vidéo</span>
+                              <span className="text-xs font-medium">
+                                {file.sourceType === 'gdrive'
+                                  ? 'Google Drive'
+                                  : file.sourceType === 'external'
+                                    ? 'Lecteur externe'
+                                    : 'Vidéo'}
+                              </span>
                             </div>
                           ) : file.previewKind === 'audio' ? (
                             <div className="flex flex-col items-center gap-1.5 text-slate-600">
@@ -1857,7 +2440,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                             {file.originalName}
                           </h3>
                           <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-1 tabular-nums truncate">
-                            <span>{formatBytes(file.size)}</span>
+                            <span>{formatFileSizeOrSource(file.size, file.sourceType)}</span>
                             <span aria-hidden="true">·</span>
                             <span>{file.folder}</span>
                             {inProgress && typeof saved?.currentTime === 'number' && (
@@ -1895,6 +2478,26 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                           </button>
 
                           <div className="flex items-center gap-1">
+                            {isCompressibleVaultFile(file) && (
+                              <button
+                                type="button"
+                                onClick={() => void handleOptimizeExistingFile(file)}
+                                disabled={
+                                  uploading ||
+                                  batchOptimizing ||
+                                  optimizingFileId === file.id
+                                }
+                                aria-label={`Optimiser ${file.originalName}`}
+                                title="Compresser ce fichier pour libérer de l’espace B2"
+                                className="p-1.5 text-emerald-600 hover:text-emerald-800 hover:bg-emerald-50 rounded-md disabled:opacity-40"
+                              >
+                                <Minimize2
+                                  className={`w-3.5 h-3.5 ${
+                                    optimizingFileId === file.id ? 'animate-pulse' : ''
+                                  }`}
+                                />
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => void handleToggleFileAdult(file)}
@@ -2016,6 +2619,11 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                               >
                                 {file.originalName}
                               </button>
+                              {duplicateInfo.duplicateIds.has(file.id) && (
+                                <span className="px-1.5 py-0.5 text-[9px] font-bold bg-amber-100 text-amber-800 rounded shrink-0">
+                                  Doublon
+                                </span>
+                              )}
                               {isNewFile(file.createdAt) && (
                                 <span className="px-1.5 py-0.5 text-[9px] font-bold bg-blue-100 text-blue-700 rounded shrink-0">
                                   Nouveau
@@ -2044,13 +2652,33 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                                   : '—'}
                           </td>
                           <td className="py-2.5 px-3 text-xs text-slate-600 text-right tabular-nums whitespace-nowrap">
-                            {formatBytes(file.size)}
+                            {formatFileSizeOrSource(file.size, file.sourceType)}
                           </td>
                           <td className="py-2.5 px-3 text-xs text-slate-500 text-right tabular-nums whitespace-nowrap">
                             {formatDate(file.createdAt)}
                           </td>
                           <td className="py-2.5 pl-3 pr-4 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1.5">
+                              {isCompressibleVaultFile(file) && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleOptimizeExistingFile(file)}
+                                  disabled={
+                                    uploading ||
+                                    batchOptimizing ||
+                                    optimizingFileId === file.id
+                                  }
+                                  aria-label={`Optimiser ${file.originalName}`}
+                                  title="Optimiser ce fichier"
+                                  className="p-1 text-emerald-600 hover:text-emerald-800 disabled:opacity-40"
+                                >
+                                  <Minimize2
+                                    className={`w-3.5 h-3.5 ${
+                                      optimizingFileId === file.id ? 'animate-pulse' : ''
+                                    }`}
+                                  />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => void handleToggleFileAdult(file)}
@@ -2314,12 +2942,37 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 </p>
               </div>
 
+              {isAdminAccount && (
+                <div>
+                  <label
+                    htmlFor="site-brand-name"
+                    className="block text-xs font-medium text-slate-700 mb-1.5"
+                  >
+                    Nom public du site visiteur (administrateur uniquement)
+                  </label>
+                  <input
+                    id="site-brand-name"
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={50}
+                    value={brandNameInput}
+                    onChange={(e) => setBrandNameInput(e.target.value)}
+                    placeholder="MythosPanel"
+                    className="w-full px-3.5 py-2.5 text-sm font-medium border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Affiché en haut du catalogue visiteur et sur la page de déverrouillage (par défaut : MythosPanel).
+                  </p>
+                </div>
+              )}
+
               <div>
                 <label
                   htmlFor="vault-name"
                   className="block text-xs font-medium text-slate-700 mb-1.5"
                 >
-                  Nom du cloud personnel
+                  Nom interne de cet espace
                 </label>
                 <input
                   id="vault-name"
@@ -2764,6 +3417,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                     file: null,
                     baseName: '',
                     extension: '',
+                    category: 'other',
                     saving: false,
                   })
                 }
@@ -2813,6 +3467,34 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
               )}
             </div>
 
+            <div>
+              <label
+                htmlFor="rename-file-category"
+                className="block text-xs font-medium text-slate-700 mb-1.5"
+              >
+                Type affiché côté visiteur
+              </label>
+              <select
+                id="rename-file-category"
+                value={renameModalState.category}
+                onChange={(e) =>
+                  setRenameModalState((prev) => ({
+                    ...prev,
+                    category: e.target.value as FileCategory,
+                  }))
+                }
+                className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+              >
+                <option value="video">Anime</option>
+                <option value="webtoon">Webtoon</option>
+                <option value="manga">Manga</option>
+                <option value="photo">Photo</option>
+                <option value="document">Document</option>
+                <option value="audio">Audio</option>
+                <option value="other">Autre</option>
+              </select>
+            </div>
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -2823,6 +3505,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                     file: null,
                     baseName: '',
                     extension: '',
+                    category: 'other',
                     saving: false,
                   })
                 }
@@ -2895,6 +3578,15 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             });
             setSelectedFileIds([]);
           }}
+        />
+      )}
+      {showExternalModal && (
+        <ExternalLinkModal
+          availableFolders={availableFolders}
+          defaultFolder={uploadFolder === '__custom__' ? 'Général' : uploadFolder}
+          defaultIsAdult={uploadIsAdult}
+          onClose={() => setShowExternalModal(false)}
+          onSubmit={handleAddExternalLinks}
         />
       )}
     </div>

@@ -16,10 +16,11 @@ import {
   S3Client,
   UploadPartCommand,
 } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { fileURLToPath } from 'url';
 import { initializeApp, getApps, getApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import type { FileCategory, LockType, PreviewKind } from './src/types.ts';
+import type { FileCategory, FileSourceType, LockType, PreviewKind } from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -55,6 +56,12 @@ interface StoredFileRecord {
   blobName: string;
   createdAt: string;
   isAdult?: boolean;
+  storageBackend?: 's3' | 'r2';
+  sourceType?: FileSourceType;
+  externalUrl?: string;
+  externalEmbedUrl?: string;
+  externalDownloadUrl?: string;
+  previewKindOverride?: PreviewKind;
 }
 
 interface StoredShareRecord {
@@ -118,9 +125,32 @@ interface VaultStore {
   ownerSettings: Record<string, OwnerSettings>;
   analytics?: AnalyticsStore;
   reports?: BrokenFileReport[];
+  brandName?: string;
+}
+
+const DEFAULT_BRAND_NAME = 'MythosPanel';
+const VALID_MANUAL_CATEGORIES = new Set<FileCategory>([
+  'video',
+  'webtoon',
+  'manga',
+  'photo',
+  'audio',
+  'document',
+  'other',
+]);
+
+function getSiteBrandName(): string {
+  const raw = typeof store.brandName === 'string' ? store.brandName.trim() : '';
+  return raw || DEFAULT_BRAND_NAME;
 }
 
 const ADMIN_EMAIL = 'shadowmind395@gmail.com';
+const ALLOWED_OWNER_EMAILS = new Set([
+  'tagnanfoinaismael@gmail.com',
+  'shadowmind395@gmail.com',
+  'apppostboostai@gmail.com',
+]);
+const B2_FREE_QUOTA_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB Backblaze B2 free cap
 
 const S3_STORE_KEY = 'voute/store.json';
 
@@ -140,18 +170,25 @@ function stripOuterQuotes(value: string | undefined): string {
     .trim();
 }
 
-function createS3Storage(): S3StorageConfig | null {
-  const bucket = stripOuterQuotes(process.env.S3_BUCKET);
-  const accessKeyId = stripOuterQuotes(process.env.S3_ACCESS_KEY_ID);
-  const secretAccessKey = stripOuterQuotes(process.env.S3_SECRET_ACCESS_KEY);
-  const endpointRaw = stripOuterQuotes(process.env.S3_ENDPOINT);
-  const region = stripOuterQuotes(process.env.S3_REGION) || 'auto';
+function createNamedS3Storage(
+  prefix: 'S3' | 'R2',
+  label: string,
+): S3StorageConfig | null {
+  const bucket = stripOuterQuotes(process.env[`${prefix}_BUCKET`]);
+  const accessKeyId = stripOuterQuotes(process.env[`${prefix}_ACCESS_KEY_ID`]);
+  const secretAccessKey = stripOuterQuotes(process.env[`${prefix}_SECRET_ACCESS_KEY`]);
+  const endpointRaw = stripOuterQuotes(process.env[`${prefix}_ENDPOINT`]);
+  const region = stripOuterQuotes(process.env[`${prefix}_REGION`]) || 'auto';
 
   if (!bucket || !accessKeyId || !secretAccessKey) {
     return null;
   }
 
-  if (/^K\d{3}/i.test(accessKeyId) && !/^K\d{3}/i.test(secretAccessKey)) {
+  if (
+    prefix === 'S3' &&
+    /^K\d{3}/i.test(accessKeyId) &&
+    !/^K\d{3}/i.test(secretAccessKey)
+  ) {
     console.warn(
       'S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY appear to be swapped (Backblaze keyID starts with digits like 005..., while applicationKey starts with K005...).',
     );
@@ -165,8 +202,7 @@ function createS3Storage(): S3StorageConfig | null {
         ? endpointRaw
         : `https://${endpointRaw}`;
       let parsed = new URL(normalizedRaw);
-      // Unwrap mobile copy-paste Google redirect links (e.g. https://www.google.com/url?sa=E&q=https%3A%2F%2Fs3...)
-      // strictly for allowlisted S3 provider domains.
+      // Unwrap mobile copy-paste Google redirect links strictly for allowlisted S3 provider domains.
       if (
         (parsed.hostname === 'www.google.com' || parsed.hostname === 'google.com') &&
         parsed.pathname === '/url'
@@ -179,22 +215,22 @@ function createS3Storage(): S3StorageConfig | null {
           );
           if (unwrapped.protocol === 'https:' && allowedHost) {
             console.warn(
-              `S3_ENDPOINT contained a Google redirect wrapper; using https://${unwrapped.hostname} instead. Please update S3_ENDPOINT in Secrets/Environment.`,
+              `${prefix}_ENDPOINT contained a Google redirect wrapper; using https://${unwrapped.hostname} instead. Please update ${prefix}_ENDPOINT in Secrets/Environment.`,
             );
             parsed = unwrapped;
           } else {
-            console.error('S3_ENDPOINT contains a Google redirect wrapper to a disallowed host.');
+            console.error(`${prefix}_ENDPOINT contains a Google redirect wrapper to a disallowed host.`);
             return null;
           }
         } catch {
-          console.error('S3_ENDPOINT contains an invalid Google redirect wrapper.');
+          console.error(`${prefix}_ENDPOINT contains an invalid Google redirect wrapper.`);
           return null;
         }
       }
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
         throw new Error('Invalid S3 endpoint protocol');
       }
-      // Strip trailing /<bucket> or /file/<bucket> if copied from Backblaze B2 UI
+      // Strip trailing /<bucket> or /file/<bucket> if copied from provider UI
       const trimmedPath = parsed.pathname.replace(/\/+$/, '');
       if (trimmedPath === `/${bucket}` || trimmedPath === `/file/${bucket}` || trimmedPath === '/file') {
         parsed.pathname = '/';
@@ -202,36 +238,36 @@ function createS3Storage(): S3StorageConfig | null {
         parsed.pathname = trimmedPath || '/';
       }
       // If a Backblaze B2 download-only URL (fXXX.backblazeb2.com) was supplied instead of the S3 endpoint,
-      // automatically switch to s3.<region>.backblazeb2.com when S3_REGION matches a B2 region.
+      // automatically switch to s3.<region>.backblazeb2.com when region matches a B2 region.
       if (/^f\d+\.backblazeb2\.com$/i.test(parsed.hostname)) {
         if (/^[a-z]{2}-[a-z]+-\d{3}$/i.test(region)) {
           const correctedHost = `s3.${region.toLowerCase()}.backblazeb2.com`;
           console.warn(
-            `S3_ENDPOINT points to Backblaze download host (${parsed.hostname}); using S3 endpoint https://${correctedHost} instead. Please update S3_ENDPOINT in your environment variables.`,
+            `${prefix}_ENDPOINT points to Backblaze download host (${parsed.hostname}); using S3 endpoint https://${correctedHost} instead. Please update ${prefix}_ENDPOINT in your environment variables.`,
           );
           parsed.hostname = correctedHost;
           parsed.pathname = '/';
         } else {
           console.error(
-            `S3_ENDPOINT (${parsed.hostname}) is a Backblaze download-only host, not an S3 API endpoint (expected https://s3.<region>.backblazeb2.com).`,
+            `${prefix}_ENDPOINT (${parsed.hostname}) is a Backblaze download-only host, not an S3 API endpoint (expected https://s3.<region>.backblazeb2.com).`,
           );
         }
       }
       endpoint = parsed.toString().replace(/\/$/, '');
       endpointHost = `${parsed.hostname}${parsed.pathname === '/' ? '' : parsed.pathname}`;
     } catch {
-      console.error('Invalid S3_ENDPOINT URL; falling back to local storage.');
+      console.error(`Invalid ${prefix}_ENDPOINT URL; skipping ${label} storage.`);
       return null;
     }
   }
 
-  console.log(`S3 storage configured: endpoint=${endpointHost} region=${region} bucket=${bucket}`);
+  console.log(`${label} storage configured: endpoint=${endpointHost} region=${region} bucket=${bucket}`);
 
   const client = new S3Client({
     region,
     endpoint,
     forcePathStyle: true,
-    // Disable aws-chunked + CRC32 trailer checksums (SDK v3 default) for Backblaze B2 / S3-compatible providers
+    // Disable aws-chunked + CRC32 trailer checksums (SDK v3 default) for Backblaze B2 / Cloudflare R2
     requestChecksumCalculation: 'WHEN_REQUIRED',
     responseChecksumValidation: 'WHEN_REQUIRED',
     credentials: {
@@ -243,7 +279,46 @@ function createS3Storage(): S3StorageConfig | null {
   return { client, bucket, endpointHost, region };
 }
 
-const s3Storage = createS3Storage();
+const s3Storage = createNamedS3Storage('S3', 'S3');
+const r2Storage = createNamedS3Storage('R2', 'R2');
+
+function getStorageModeLabel(): 'dual' | 'r2' | 's3' | 'local' {
+  if (s3Storage && r2Storage) return 'dual';
+  if (r2Storage) return 'r2';
+  if (s3Storage) return 's3';
+  return 'local';
+}
+
+function getStorageForFile(file: Pick<StoredFileRecord, 'storageBackend'>): S3StorageConfig | null {
+  if (file.storageBackend === 'r2' && r2Storage) return r2Storage;
+  if (file.storageBackend === 's3' && s3Storage) return s3Storage;
+  return s3Storage || r2Storage;
+}
+
+function getUploadStorageTarget(): {
+  backend: 's3' | 'r2';
+  storage: S3StorageConfig;
+} | null {
+  // Prefer Cloudflare R2 for new uploads when configured (10 GB free + unlimited downloads),
+  // while keeping all existing Backblaze B2 files readable and intact.
+  if (r2Storage) return { backend: 'r2', storage: r2Storage };
+  if (s3Storage) return { backend: 's3', storage: s3Storage };
+  return null;
+}
+
+const S3_DIRECT_REDIRECT =
+  !/^(false|0|no|off)$/i.test((process.env.S3_DIRECT_REDIRECT || 'true').trim());
+// Disabled by default because fetch()-based readers (CBZ/ZIP, PDF.js, Office, HTML, TXT, EPUB)
+// require CORS rules on the Backblaze B2 / Cloudflare R2 bucket to follow a cross-origin 302 redirect.
+const S3_REDIRECT_FETCH_ASSETS =
+  /^(true|1|yes|on)$/i.test((process.env.S3_REDIRECT_FETCH_ASSETS || 'false').trim());
+const RAW_SIGNED_TTL = Number(process.env.S3_SIGNED_URL_TTL_SECONDS || 1800);
+const S3_SIGNED_URL_TTL_SECONDS =
+  Number.isFinite(RAW_SIGNED_TTL) && RAW_SIGNED_TTL > 0
+    ? Math.max(60, Math.min(3600, Math.floor(RAW_SIGNED_TTL)))
+    : 1800;
+
+let lastStoreETagBackend: 's3' | 'r2' | null = null;
 
 function getS3ErrorMeta(err: unknown): {
   name: string;
@@ -304,7 +379,15 @@ function getFriendlyS3WriteError(err: unknown): string {
     httpStatusCode === 403 ||
     /AccessDenied|Unauthorized/i.test(tag)
   ) {
-    return `Droits d’écriture refusés par Backblaze (${detail}). Vérifiez que la clé a bien « Read and Write » sur ce bucket.`;
+    const safeMessage = getSafeS3ErrorMessage(err);
+    if (/storage cap|total storage|size cap/i.test(safeMessage)) {
+      return `Limite de stockage Backblaze B2 atteinte (${detail}). L’offre gratuite est limitée à 10 Go : supprimez des fichiers ou augmentez la limite dans Caps & Alerts sur Backblaze.`;
+    }
+    if (/cap exceeded|transaction|class c|class b|class a|bandwidth|quota/i.test(safeMessage)) {
+      return `Quota Backblaze B2 temporairement atteint (${detail}). Il se réinitialise automatiquement à minuit UTC ou peut être ajusté dans Caps & Alerts sur Backblaze.`;
+    }
+    const reasonSuffix = safeMessage ? ` — ${safeMessage}` : '';
+    return `Accès en écriture refusé par Backblaze (${detail}${reasonSuffix}). Vérifiez que la clé a bien « Read and Write » sur ce bucket et vos plafonds Caps & Alerts.`;
   }
   if (/AuthorizationHeaderMalformed/i.test(tag)) {
     return `Région S3_REGION incompatible avec l’endpoint (${detail}). Vérifiez S3_REGION.`;
@@ -597,10 +680,12 @@ async function pruneLocalBlobCache(): Promise<void> {
   }
 }
 
+let needsR2StoreSeed = false;
+
 async function syncStoreFromS3(
   force = false,
 ): Promise<'updated' | 'not_modified' | 'missing' | 'error'> {
-  if (!s3Storage) return 'not_modified';
+  if (!s3Storage && !r2Storage) return 'not_modified';
 
   if (writeChain) {
     await writeChain.catch(() => {});
@@ -626,102 +711,162 @@ async function syncStoreFromS3(
     return activeSyncPromise;
   }
 
+  const candidates: Array<{ backend: 'r2' | 's3'; storage: S3StorageConfig }> = [];
+  if (r2Storage) candidates.push({ backend: 'r2', storage: r2Storage });
+  if (s3Storage) candidates.push({ backend: 's3', storage: s3Storage });
+
   const runSync = async (): Promise<'updated' | 'not_modified' | 'missing' | 'error'> => {
     const versionBeforeGet = storeWriteVersion;
+    let sawMissing = false;
+    let r2WasMissing = false;
+    let lastFailure: {
+      err: unknown;
+      candidate: { backend: 'r2' | 's3'; storage: S3StorageConfig };
+    } | null = null;
+
     try {
-      const res = await s3Storage.client.send(
-        new GetObjectCommand({
-          Bucket: s3Storage.bucket,
-          Key: S3_STORE_KEY,
-          ...(lastStoreETag ? { IfNoneMatch: lastStoreETag } : {}),
-        }),
-        { abortSignal: AbortSignal.timeout(10_000) },
-      );
+      for (const candidate of candidates) {
+        const useIfNoneMatch =
+          Boolean(lastStoreETag) && lastStoreETagBackend === candidate.backend;
 
-      if (storeWriteVersion !== versionBeforeGet) {
-        return 'not_modified';
-      }
+        try {
+          const res = await candidate.storage.client.send(
+            new GetObjectCommand({
+              Bucket: candidate.storage.bucket,
+              Key: S3_STORE_KEY,
+              ...(useIfNoneMatch && lastStoreETag ? { IfNoneMatch: lastStoreETag } : {}),
+            }),
+            { abortSignal: AbortSignal.timeout(10_000) },
+          );
 
-      const raw = await streamToUtf8(res.Body);
-      if (storeWriteVersion !== versionBeforeGet) {
-        return 'not_modified';
-      }
+          if (storeWriteVersion !== versionBeforeGet) {
+            return 'not_modified';
+          }
 
-      if (raw.trim()) {
-        // Validate JSON before replacing in-memory state so a partial payload never wipes store
-        const parsedCheck = JSON.parse(raw) as unknown;
-        if (parsedCheck && typeof parsedCheck === 'object' && !Array.isArray(parsedCheck)) {
-          store = parseStorePayload(raw);
-          const tmpPath = `${DB_PATH}.${crypto.randomUUID()}.tmp`;
-          await fs.promises.writeFile(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
-          await fs.promises.rename(tmpPath, DB_PATH);
+          const raw = await streamToUtf8(res.Body);
+          if (storeWriteVersion !== versionBeforeGet) {
+            return 'not_modified';
+          }
+
+          if (raw.trim()) {
+            // Validate JSON before replacing in-memory state so a partial payload never wipes store
+            const parsedCheck = JSON.parse(raw) as unknown;
+            if (parsedCheck && typeof parsedCheck === 'object' && !Array.isArray(parsedCheck)) {
+              const prevSharesById = new Map(store.shares.map((s) => [s.id, s]));
+              const nextStore = parseStorePayload(raw);
+              for (const s of nextStore.shares) {
+                const prev = prevSharesById.get(s.id);
+                if (prev && (prev.accessCount || 0) > (s.accessCount || 0)) {
+                  s.accessCount = prev.accessCount;
+                }
+                if (
+                  prev?.lastAccessAt &&
+                  (!s.lastAccessAt || prev.lastAccessAt > s.lastAccessAt)
+                ) {
+                  s.lastAccessAt = prev.lastAccessAt;
+                }
+              }
+              store = nextStore;
+              const tmpPath = `${DB_PATH}.${crypto.randomUUID()}.tmp`;
+              await fs.promises.writeFile(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
+              await fs.promises.rename(tmpPath, DB_PATH);
+            }
+          }
+
+          if (res.ETag) {
+            lastStoreETag = res.ETag;
+            lastStoreETagBackend = candidate.backend;
+          }
+          if (candidate.backend === 'r2') {
+            needsR2StoreSeed = false;
+          } else if (r2WasMissing) {
+            needsR2StoreSeed = true;
+          }
+          lastStoreSyncAt = Date.now();
+          lastStoreErrorAt = 0;
+          lastStoreCapAt = 0;
+          lastLoggedSyncErrorKey = '';
+          return 'updated';
+        } catch (err) {
+          const meta = getS3ErrorMeta(err);
+          if (meta.httpStatusCode === 304 || meta.name === 'NotModified') {
+            lastStoreSyncAt = Date.now();
+            lastStoreErrorAt = 0;
+            lastStoreCapAt = 0;
+            lastLoggedSyncErrorKey = '';
+            return 'not_modified';
+          }
+          if (meta.name === 'NoSuchKey' || meta.httpStatusCode === 404) {
+            sawMissing = true;
+            if (candidate.backend === 'r2') {
+              r2WasMissing = true;
+            }
+            if (lastStoreETagBackend === candidate.backend) {
+              lastStoreETag = null;
+              lastStoreETagBackend = null;
+            }
+            continue;
+          }
+          if (meta.httpStatusCode === 403 && lastStoreETagBackend === candidate.backend) {
+            lastStoreETag = null;
+            lastStoreETagBackend = null;
+          }
+          lastFailure = { err, candidate };
+          continue;
         }
       }
 
-      if (res.ETag) {
-        lastStoreETag = res.ETag;
-      }
-      lastStoreSyncAt = Date.now();
-      lastStoreErrorAt = 0;
-      lastStoreCapAt = 0;
-      lastLoggedSyncErrorKey = '';
-      return 'updated';
-    } catch (err) {
-      const meta = getS3ErrorMeta(err);
-      if (meta.httpStatusCode === 304 || meta.name === 'NotModified') {
-        lastStoreSyncAt = Date.now();
-        lastStoreErrorAt = 0;
-        lastStoreCapAt = 0;
-        lastLoggedSyncErrorKey = '';
-        return 'not_modified';
-      }
-      if (meta.name === 'NoSuchKey' || meta.httpStatusCode === 404) {
+      if (sawMissing && !lastFailure) {
         lastStoreETag = null;
+        lastStoreETagBackend = null;
         lastStoreSyncAt = Date.now();
         lastStoreErrorAt = 0;
         lastStoreCapAt = 0;
         lastLoggedSyncErrorKey = '';
         return 'missing';
       }
-      const errNow = Date.now();
-      lastStoreErrorAt = errNow;
-      if (meta.httpStatusCode === 403) {
-        lastStoreETag = null;
-      }
-      const safeMessage = getSafeS3ErrorMessage(err);
-      const isCapExceeded =
-        meta.httpStatusCode === 403 &&
-        /cap exceeded|bandwidth|class b|quota/i.test(safeMessage);
-      if (isCapExceeded) {
-        lastStoreCapAt = errNow;
-      } else {
-        lastStoreCapAt = 0;
-      }
-      const errorKey = `${meta.name}:${meta.code}:${meta.httpStatusCode ?? ''}:${safeMessage}`;
-      if (
-        errorKey !== lastLoggedSyncErrorKey ||
-        errNow - lastLoggedSyncErrorAt >= STORE_SYNC_ERROR_LOG_COOLDOWN_MS
-      ) {
-        lastLoggedSyncErrorKey = errorKey;
-        lastLoggedSyncErrorAt = errNow;
-        const payload = JSON.stringify({
-          ...meta,
-          message: safeMessage || undefined,
-          endpoint: s3Storage.endpointHost,
-          region: s3Storage.region,
-          bucket: s3Storage.bucket,
-          key: S3_STORE_KEY,
-        });
+
+      if (lastFailure) {
+        const meta = getS3ErrorMeta(lastFailure.err);
+        const errNow = Date.now();
+        lastStoreErrorAt = errNow;
+        const safeMessage = getSafeS3ErrorMessage(lastFailure.err);
+        const isCapExceeded =
+          lastFailure.candidate.backend === 's3' &&
+          meta.httpStatusCode === 403 &&
+          /cap exceeded|bandwidth|class b|quota/i.test(safeMessage);
         if (isCapExceeded) {
-          console.warn(
-            'Backblaze B2 daily download/Class B cap reached; serving local store state until reset (00:00 UTC) or Caps & Alerts update.',
-            payload,
-          );
+          lastStoreCapAt = errNow;
         } else {
-          console.error(
-            'Failed to sync remote vault store from S3; using current store state.',
-            payload,
-          );
+          lastStoreCapAt = 0;
+        }
+        const errorKey = `${lastFailure.candidate.backend}:${meta.name}:${meta.code}:${meta.httpStatusCode ?? ''}:${safeMessage}`;
+        if (
+          errorKey !== lastLoggedSyncErrorKey ||
+          errNow - lastLoggedSyncErrorAt >= STORE_SYNC_ERROR_LOG_COOLDOWN_MS
+        ) {
+          lastLoggedSyncErrorKey = errorKey;
+          lastLoggedSyncErrorAt = errNow;
+          const payload = JSON.stringify({
+            backend: lastFailure.candidate.backend,
+            ...meta,
+            message: safeMessage || undefined,
+            endpoint: lastFailure.candidate.storage.endpointHost,
+            region: lastFailure.candidate.storage.region,
+            bucket: lastFailure.candidate.storage.bucket,
+            key: S3_STORE_KEY,
+          });
+          if (isCapExceeded) {
+            console.warn(
+              'Backblaze B2 daily download/Class B cap reached; serving local store state until reset (00:00 UTC) or Caps & Alerts update.',
+              payload,
+            );
+          } else {
+            console.error(
+              'Failed to sync remote vault store from cloud storage; using current store state.',
+              payload,
+            );
+          }
         }
       }
       return 'error';
@@ -735,14 +880,14 @@ async function syncStoreFromS3(
 }
 
 async function initStore(): Promise<void> {
-  if (!s3Storage) return;
+  if (!s3Storage && !r2Storage) return;
   const result = await syncStoreFromS3(true);
-  if (result === 'missing') {
+  if (result === 'missing' || (result === 'updated' && needsR2StoreSeed && r2Storage)) {
     try {
       await persistStore();
     } catch (persistErr) {
       console.error(
-        'Failed to initialize remote vault store in S3; server continuing with local store.',
+        'Failed to initialize remote vault store; server continuing with local store.',
         JSON.stringify(getS3ErrorMeta(persistErr)),
       );
     }
@@ -759,7 +904,39 @@ function persistStore(): Promise<void> {
       await fs.promises.writeFile(tmpPath, snapshot, 'utf-8');
       await fs.promises.rename(tmpPath, DB_PATH);
 
-      if (s3Storage) {
+      if (r2Storage) {
+        const putRes = await r2Storage.client.send(
+          new PutObjectCommand({
+            Bucket: r2Storage.bucket,
+            Key: S3_STORE_KEY,
+            Body: snapshot,
+            ContentType: 'application/json; charset=utf-8',
+          }),
+        );
+        if (putRes.ETag) {
+          lastStoreETag = putRes.ETag;
+          lastStoreETagBackend = 'r2';
+        }
+        needsR2StoreSeed = false;
+        lastStoreSyncAt = Date.now();
+        lastStoreErrorAt = 0;
+        lastStoreCapAt = 0;
+        lastLoggedSyncErrorKey = '';
+
+        // Mirror metadata best-effort to Backblaze B2 so a full/capped B2 bucket never blocks R2 writes.
+        if (s3Storage) {
+          s3Storage.client
+            .send(
+              new PutObjectCommand({
+                Bucket: s3Storage.bucket,
+                Key: S3_STORE_KEY,
+                Body: snapshot,
+                ContentType: 'application/json; charset=utf-8',
+              }),
+            )
+            .catch(() => {});
+        }
+      } else if (s3Storage) {
         const putRes = await s3Storage.client.send(
           new PutObjectCommand({
             Bucket: s3Storage.bucket,
@@ -770,9 +947,11 @@ function persistStore(): Promise<void> {
         );
         if (putRes.ETag) {
           lastStoreETag = putRes.ETag;
+          lastStoreETagBackend = 's3';
         }
         lastStoreSyncAt = Date.now();
         lastStoreErrorAt = 0;
+        lastStoreCapAt = 0;
         lastLoggedSyncErrorKey = '';
       }
     });
@@ -1033,6 +1212,268 @@ function getPreviewKind(originalName: string, mimeType: string): PreviewKind {
   return 'none';
 }
 
+function getFilePreviewKind(file: StoredFileRecord): PreviewKind {
+  if (file.previewKindOverride) return file.previewKindOverride;
+  if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
+    const guessed = getPreviewKind(file.originalName, file.mimeType);
+    if (guessed === 'image' || guessed === 'video' || guessed === 'audio' || guessed === 'embed') {
+      return guessed;
+    }
+    return 'embed';
+  }
+  return getPreviewKind(file.originalName, file.mimeType);
+}
+
+function getFileCanPreviewInline(file: StoredFileRecord): boolean {
+  if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
+    return true;
+  }
+  return canPreviewInline(file.mimeType, file.originalName);
+}
+
+function computeSharedStorageSummary() {
+  let b2UsedBytes = 0;
+  let b2FileCount = 0;
+  let gdriveCount = 0;
+  let externalCount = 0;
+
+  for (const f of store.files) {
+    if (f.sourceType === 'gdrive') {
+      gdriveCount += 1;
+    } else if (f.sourceType === 'external') {
+      externalCount += 1;
+    } else {
+      b2FileCount += 1;
+      b2UsedBytes += Math.max(0, Number(f.size) || 0);
+    }
+  }
+
+  return {
+    b2UsedBytes,
+    b2QuotaBytes: B2_FREE_QUOTA_BYTES,
+    b2FileCount,
+    gdriveCount,
+    externalCount,
+  };
+}
+
+interface ParsedExternalMedia {
+  sourceType: 'gdrive' | 'external';
+  externalUrl: string;
+  externalEmbedUrl: string;
+  externalDownloadUrl?: string;
+  previewKind: PreviewKind;
+  category: FileCategory;
+  mimeType: string;
+  defaultTitle: string;
+}
+
+function parseExternalMediaUrl(
+  rawUrl: string,
+  kindHint?: string,
+  titleHint?: string,
+): ParsedExternalMedia | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 1500) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  if (parsed.username || parsed.password) return null;
+
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname;
+  const safeHref = parsed.toString();
+
+  const hint = (kindHint || 'auto').toLowerCase();
+  const titleExt = titleHint ? path.extname(titleHint).toLowerCase() : '';
+
+  const categoryForHint = (
+    fallback: FileCategory,
+  ): { category: FileCategory; mimeType: string; previewKind: PreviewKind } => {
+    if (hint === 'video') return { category: 'video', mimeType: 'video/mp4', previewKind: 'embed' };
+    if (hint === 'image') return { category: 'photo', mimeType: 'image/jpeg', previewKind: 'image' };
+    if (hint === 'audio') return { category: 'audio', mimeType: 'audio/mpeg', previewKind: 'embed' };
+    if (hint === 'webtoon') return { category: 'webtoon', mimeType: 'application/pdf', previewKind: 'embed' };
+    if (hint === 'manga') return { category: 'manga', mimeType: 'application/pdf', previewKind: 'embed' };
+    if (hint === 'document') return { category: 'document', mimeType: 'application/pdf', previewKind: 'embed' };
+    if (titleExt && ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif'].includes(titleExt)) {
+      return { category: 'photo', mimeType: EXTENSION_MIME_MAP[titleExt] || 'image/jpeg', previewKind: 'image' };
+    }
+    if (titleExt && ['.mp4', '.m4v', '.mkv', '.webm', '.mov', '.avi'].includes(titleExt)) {
+      return { category: 'video', mimeType: EXTENSION_MIME_MAP[titleExt] || 'video/mp4', previewKind: 'embed' };
+    }
+    if (titleExt && ['.cbz', '.zip', '.html', '.htm'].includes(titleExt)) {
+      return { category: 'webtoon', mimeType: 'application/vnd.comicbook+zip', previewKind: 'embed' };
+    }
+    if (titleExt && ['.pdf', '.epub', '.docx', '.pptx', '.xlsx'].includes(titleExt)) {
+      return { category: 'document', mimeType: EXTENSION_MIME_MAP[titleExt] || 'application/pdf', previewKind: 'embed' };
+    }
+    if (titleExt && ['.mp3', '.m4a', '.ogg', '.wav', '.flac'].includes(titleExt)) {
+      return { category: 'audio', mimeType: EXTENSION_MIME_MAP[titleExt] || 'audio/mpeg', previewKind: 'embed' };
+    }
+    return { category: fallback, mimeType: fallback === 'video' ? 'video/mp4' : 'application/octet-stream', previewKind: 'embed' };
+  };
+
+  // Google Drive file links
+  if (host === 'drive.google.com') {
+    const fileMatch =
+      pathname.match(/\/file\/d\/([A-Za-z0-9_-]{10,})/) ||
+      pathname.match(/\/d\/([A-Za-z0-9_-]{10,})/);
+    const idParam = parsed.searchParams.get('id');
+    const driveId = fileMatch?.[1] || (idParam && /^[A-Za-z0-9_-]{10,}$/.test(idParam) ? idParam : '');
+    if (driveId) {
+      const resolved = categoryForHint('video');
+      const isImage = resolved.previewKind === 'image';
+      return {
+        sourceType: 'gdrive',
+        externalUrl: safeHref,
+        externalEmbedUrl: isImage
+          ? `https://drive.google.com/thumbnail?id=${driveId}&sz=w1600`
+          : `https://drive.google.com/file/d/${driveId}/preview`,
+        externalDownloadUrl: `https://drive.google.com/uc?export=download&id=${driveId}`,
+        previewKind: isImage ? 'image' : 'embed',
+        category: resolved.category,
+        mimeType: resolved.mimeType,
+        defaultTitle: `Google Drive - ${driveId.slice(0, 8)}`,
+      };
+    }
+  }
+
+  // Google Docs / Sheets / Slides links
+  if (host === 'docs.google.com') {
+    const docMatch = pathname.match(/\/(document|spreadsheets|presentation)\/d\/([A-Za-z0-9_-]{10,})/);
+    if (docMatch) {
+      const [, docType, docId] = docMatch;
+      return {
+        sourceType: 'gdrive',
+        externalUrl: safeHref,
+        externalEmbedUrl: `https://docs.google.com/${docType}/d/${docId}/preview`,
+        previewKind: 'embed',
+        category: 'document',
+        mimeType: 'application/pdf',
+        defaultTitle: `Document Google - ${docId.slice(0, 8)}`,
+      };
+    }
+  }
+
+  // YouTube
+  if (host.includes('youtube.com') || host === 'youtu.be') {
+    let vid = '';
+    if (host === 'youtu.be') {
+      vid = pathname.replace(/^\//, '').split('/')[0] || '';
+    } else if (pathname.startsWith('/watch')) {
+      vid = parsed.searchParams.get('v') || '';
+    } else if (pathname.startsWith('/embed/') || pathname.startsWith('/shorts/')) {
+      vid = pathname.split('/')[2] || '';
+    }
+    if (/^[A-Za-z0-9_-]{6,20}$/.test(vid)) {
+      return {
+        sourceType: 'external',
+        externalUrl: safeHref,
+        externalEmbedUrl: `https://www.youtube-nocookie.com/embed/${vid}?rel=0`,
+        previewKind: 'embed',
+        category: 'video',
+        mimeType: 'video/mp4',
+        defaultTitle: `Vidéo YouTube - ${vid}`,
+      };
+    }
+  }
+
+  // Dailymotion
+  if (host.includes('dailymotion.com') || host === 'dai.ly') {
+    const match =
+      host === 'dai.ly'
+        ? pathname.match(/^\/([A-Za-z0-9]+)/)
+        : pathname.match(/\/(?:embed\/)?video\/([A-Za-z0-9]+)/);
+    const vid = match?.[1] || '';
+    if (vid) {
+      return {
+        sourceType: 'external',
+        externalUrl: safeHref,
+        externalEmbedUrl: `https://www.dailymotion.com/embed/video/${vid}`,
+        previewKind: 'embed',
+        category: 'video',
+        mimeType: 'video/mp4',
+        defaultTitle: `Vidéo Dailymotion - ${vid}`,
+      };
+    }
+  }
+
+  // Streamtape
+  if (host.includes('streamtape.')) {
+    const match = pathname.match(/^\/[ve]\/([A-Za-z0-9_-]+)/);
+    const vid = match?.[1] || '';
+    if (vid) {
+      return {
+        sourceType: 'external',
+        externalUrl: safeHref,
+        externalEmbedUrl: `https://streamtape.com/e/${vid}`,
+        previewKind: 'embed',
+        category: 'video',
+        mimeType: 'video/mp4',
+        defaultTitle: `Vidéo - ${vid}`,
+      };
+    }
+  }
+
+  // Direct video / audio / image URLs
+  const urlExt = path.extname(pathname).toLowerCase();
+  if (['.mp4', '.m4v', '.webm', '.mov', '.ogv'].includes(urlExt)) {
+    return {
+      sourceType: 'external',
+      externalUrl: safeHref,
+      externalEmbedUrl: safeHref,
+      externalDownloadUrl: safeHref,
+      previewKind: 'video',
+      category: 'video',
+      mimeType: EXTENSION_MIME_MAP[urlExt] || 'video/mp4',
+      defaultTitle: sanitizeFileName(path.basename(pathname) || 'video.mp4'),
+    };
+  }
+  if (['.mp3', '.m4a', '.ogg', '.wav', '.aac', '.flac'].includes(urlExt)) {
+    return {
+      sourceType: 'external',
+      externalUrl: safeHref,
+      externalEmbedUrl: safeHref,
+      externalDownloadUrl: safeHref,
+      previewKind: 'audio',
+      category: 'audio',
+      mimeType: EXTENSION_MIME_MAP[urlExt] || 'audio/mpeg',
+      defaultTitle: sanitizeFileName(path.basename(pathname) || 'audio.mp3'),
+    };
+  }
+  if (['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif'].includes(urlExt)) {
+    return {
+      sourceType: 'external',
+      externalUrl: safeHref,
+      externalEmbedUrl: safeHref,
+      externalDownloadUrl: safeHref,
+      previewKind: 'image',
+      category: 'photo',
+      mimeType: EXTENSION_MIME_MAP[urlExt] || 'image/jpeg',
+      defaultTitle: sanitizeFileName(path.basename(pathname) || 'image.jpg'),
+    };
+  }
+
+  // Generic external embed player (e.g. sibnet, ok.ru, sendvid, etc.)
+  const resolved = categoryForHint('video');
+  const fallbackBase = path.basename(pathname).replace(/\.[^.]+$/, '') || host;
+  return {
+    sourceType: 'external',
+    externalUrl: safeHref,
+    externalEmbedUrl: safeHref,
+    previewKind: resolved.previewKind,
+    category: resolved.category,
+    mimeType: resolved.mimeType,
+    defaultTitle: sanitizeFileName(fallbackBase),
+  };
+}
+
 function canPreviewInline(mimeType: string, originalName = ''): boolean {
   const effectiveMime = resolveEffectiveMimeType(originalName, mimeType);
   if (INLINE_SAFE_MIME_TYPES.has(effectiveMime)) return true;
@@ -1231,6 +1672,14 @@ function getOwnerSeriesMeta(ownerUid: string): Record<string, SeriesMetaEntry> {
   return raw && typeof raw === 'object' ? raw : {};
 }
 
+function isAllowedOwnerEmail(email: string | undefined, emailVerified: boolean): boolean {
+  return (
+    emailVerified === true &&
+    typeof email === 'string' &&
+    ALLOWED_OWNER_EMAILS.has(email.toLowerCase())
+  );
+}
+
 async function requireFirebaseAuth(
   req: AuthenticatedRequest,
   res: Response,
@@ -1248,12 +1697,22 @@ async function requireFirebaseAuth(
   }
   try {
     const decoded = await adminAuth.verifyIdToken(idToken);
+    const email = typeof decoded.email === 'string' ? decoded.email : undefined;
+    const emailVerified = decoded.email_verified === true;
+    if (!isAllowedOwnerEmail(email, emailVerified)) {
+      res.status(403).json({
+        code: 'OWNER_NOT_ALLOWED',
+        error:
+          'Accès réservé : seuls les comptes éditeurs autorisés peuvent utiliser Voûte. Les visiteurs accèdent aux contenus via un lien partagé.',
+      });
+      return;
+    }
     req.authUid = decoded.uid;
-    req.authEmail = typeof decoded.email === 'string' ? decoded.email : undefined;
-    req.authEmailVerified = decoded.email_verified === true;
+    req.authEmail = email;
+    req.authEmailVerified = emailVerified;
     req.authName =
       (typeof decoded.name === 'string' && decoded.name.trim()) ||
-      (typeof decoded.email === 'string' ? decoded.email.split('@')[0] : 'Propriétaire');
+      (email ? email.split('@')[0] : 'Propriétaire');
     next();
   } catch {
     res.status(401).json({ error: 'Session expirée ou invalide. Veuillez vous reconnecter.' });
@@ -1277,6 +1736,20 @@ function applyResponseHeaders(
     res.setHeader('Vary', 'Authorization, Range');
   } else {
     res.setHeader('Cache-Control', 'private, no-store');
+  }
+  const isSwCacheable =
+    !file.isAdult &&
+    !forceDownload &&
+    cacheSeconds > 0 &&
+    (previewKind === 'image' ||
+      previewKind === 'pdf' ||
+      previewKind === 'cbz' ||
+      previewKind === 'html' ||
+      previewKind === 'text' ||
+      previewKind === 'office' ||
+      previewKind === 'epub');
+  if (isSwCacheable) {
+    res.setHeader('X-Voute-Cacheable', '1');
   }
   res.setHeader('Accept-Ranges', 'bytes');
 
@@ -1309,6 +1782,103 @@ function applyResponseHeaders(
   }
 }
 
+async function trySendSignedS3Redirect(
+  req: Request,
+  res: Response,
+  file: StoredFileRecord,
+  forceDownload: boolean,
+  inlineTextMode: boolean,
+  cacheSeconds: number,
+): Promise<boolean> {
+  if (!S3_DIRECT_REDIRECT) return false;
+  // Allow explicit ?proxy=1 fallback (e.g. tiny 16-byte error diagnostics or owner compression fetch)
+  if (req.query.proxy === '1') return false;
+
+  const readStorage = getStorageForFile(file);
+  if (!readStorage) return false;
+
+  const effectiveMime = resolveEffectiveMimeType(file.originalName, file.mimeType);
+  const previewKind = getPreviewKind(file.originalName, effectiveMime);
+  const safeInline = !forceDownload && INLINE_SAFE_MIME_TYPES.has(effectiveMime);
+
+  // Keep SVG proxied so our CSP sandbox header is always enforced directly.
+  if (!forceDownload && effectiveMime === 'image/svg+xml') return false;
+
+  // Browser elements (<video>, <audio>, <img>, <a download>) follow cross-origin 302 redirects
+  // without requiring bucket CORS, saving almost 100% of Render bandwidth out of the box.
+  const canRedirectWithoutCors =
+    forceDownload ||
+    previewKind === 'video' ||
+    previewKind === 'audio' ||
+    previewKind === 'image';
+
+  if (!canRedirectWithoutCors && !S3_REDIRECT_FETCH_ASSETS) {
+    return false;
+  }
+
+  let s3Key: string;
+  try {
+    s3Key = resolveS3BlobKey(file.blobName);
+  } catch {
+    res.status(404).json({ error: 'Fichier introuvable.' });
+    return true;
+  }
+
+  const encodedName = encodeURIComponent(file.originalName);
+  let responseContentType: string;
+  let responseContentDisposition: string;
+
+  if (inlineTextMode && (previewKind === 'html' || previewKind === 'text')) {
+    responseContentType = 'text/plain; charset=utf-8';
+    responseContentDisposition = `inline; filename*=UTF-8''${encodedName}`;
+  } else if (
+    !forceDownload &&
+    (previewKind === 'cbz' || previewKind === 'office' || previewKind === 'epub')
+  ) {
+    responseContentType = 'application/octet-stream';
+    responseContentDisposition = `inline; filename*=UTF-8''${encodedName}`;
+  } else if (safeInline) {
+    responseContentType = effectiveMime;
+    responseContentDisposition = `inline; filename*=UTF-8''${encodedName}`;
+  } else {
+    responseContentType = forceDownload
+      ? 'application/octet-stream'
+      : effectiveMime || 'application/octet-stream';
+    responseContentDisposition = `attachment; filename*=UTF-8''${encodedName}`;
+  }
+
+  const responseCacheControl =
+    !forceDownload && cacheSeconds > 0 ? `private, max-age=${cacheSeconds}` : 'private, no-store';
+  const expiresIn = file.isAdult
+    ? Math.min(S3_SIGNED_URL_TTL_SECONDS, 300)
+    : S3_SIGNED_URL_TTL_SECONDS;
+
+  try {
+    const command = new GetObjectCommand({
+      Bucket: readStorage.bucket,
+      Key: s3Key,
+      ResponseContentType: responseContentType,
+      ResponseContentDisposition: responseContentDisposition,
+      ResponseCacheControl: responseCacheControl,
+    });
+    const signedUrl = await getSignedUrl(
+      readStorage.client as unknown as Parameters<typeof getSignedUrl>[0],
+      command as unknown as Parameters<typeof getSignedUrl>[1],
+      { expiresIn },
+    );
+
+    // Never cache the 302 redirect itself so revoked shares or changed 18+ PINs stop working immediately.
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.redirect(302, signedUrl);
+    return true;
+  } catch (err) {
+    console.warn('Presigned S3 redirect failed, falling back to stream:', err);
+    return false;
+  }
+}
+
 async function sendFileStream(
   req: Request,
   res: Response,
@@ -1317,6 +1887,10 @@ async function sendFileStream(
   inlineTextMode = false,
   cacheSeconds = 0,
 ): Promise<void> {
+  if (await trySendSignedS3Redirect(req, res, file, forceDownload, inlineTextMode, cacheSeconds)) {
+    return;
+  }
+
   const rangeHeader = req.headers.range;
   let validRange: string | undefined;
   if (rangeHeader) {
@@ -1370,7 +1944,8 @@ async function sendFileStream(
     }
   }
 
-  if (s3Storage) {
+  const readStorage = getStorageForFile(file);
+  if (readStorage) {
     let s3Key: string;
     try {
       s3Key = resolveS3BlobKey(file.blobName);
@@ -1380,9 +1955,9 @@ async function sendFileStream(
     }
 
     try {
-      const s3Res = await s3Storage.client.send(
+      const s3Res = await readStorage.client.send(
         new GetObjectCommand({
-          Bucket: s3Storage.bucket,
+          Bucket: readStorage.bucket,
           Key: s3Key,
           Range: validRange,
         }),
@@ -1562,7 +2137,7 @@ async function startServer() {
 
   // Health check
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, storage: s3Storage ? 's3' : 'local' });
+    res.json({ ok: true, storage: getStorageModeLabel() });
   });
 
   // =========================================================================
@@ -1577,6 +2152,8 @@ async function startServer() {
       allowDownloads: isDownloadsAllowed(uid),
       antiCapture: isAntiCaptureEnabled(uid),
       adultSettings: getOwnerAdultMeta(uid),
+      brandName: getSiteBrandName(),
+      isAdmin: isAdminRequest(req),
     });
   });
 
@@ -1588,6 +2165,7 @@ async function startServer() {
     const hasAdultLockType = req.body?.adultLockType !== undefined;
     const hasAdultSecret = typeof req.body?.adultSecret === 'string' && req.body.adultSecret.trim().length > 0;
     const removeAdultPassword = req.body?.removeAdultPassword === true;
+    const hasBrandName = typeof req.body?.brandName === 'string';
 
     if (
       !hasAllowDownloads &&
@@ -1595,9 +2173,14 @@ async function startServer() {
       !hasAdultVisibility &&
       !hasAdultLockType &&
       !hasAdultSecret &&
-      !removeAdultPassword
+      !removeAdultPassword &&
+      !hasBrandName
     ) {
       res.status(400).json({ error: 'Aucun paramètre fourni.' });
+      return;
+    }
+    if (hasBrandName && !isAdminRequest(req)) {
+      res.status(403).json({ error: 'Seul le compte administrateur peut modifier le nom du site.' });
       return;
     }
     if (hasAllowDownloads && typeof req.body.allowDownloads !== 'boolean') {
@@ -1671,10 +2254,21 @@ async function startServer() {
       nextSettings.adultSecretVersion = (prevSettings?.adultSecretVersion ?? 0) + 1;
     }
 
+    const prevBrandName = store.brandName;
+    if (hasBrandName && isAdminRequest(req)) {
+      const cleaned = (req.body.brandName as string).replace(/[\x00-\x1f\x7f<>]/g, '').trim().slice(0, 50);
+      if (cleaned.length < 2) {
+        res.status(400).json({ error: 'Le nom du site doit contenir au moins 2 caractères.' });
+        return;
+      }
+      store.brandName = cleaned;
+    }
+
     store.ownerSettings[uid] = nextSettings;
     try {
       await persistStore();
     } catch {
+      store.brandName = prevBrandName;
       if (prevSettings) {
         store.ownerSettings[uid] = prevSettings;
       } else {
@@ -1690,6 +2284,8 @@ async function startServer() {
       allowDownloads: nextSettings.allowDownloads,
       antiCapture: nextSettings.antiCapture !== false,
       adultSettings: getOwnerAdultMeta(uid),
+      brandName: getSiteBrandName(),
+      isAdmin: isAdminRequest(req),
     });
   });
 
@@ -1706,12 +2302,16 @@ async function startServer() {
         originalName: f.originalName,
         mimeType: f.mimeType,
         size: f.size,
-        category: categorizeFile(f.originalName, f.mimeType),
+        category: f.category || categorizeFile(f.originalName, f.mimeType),
         folder: f.folder,
         createdAt: f.createdAt,
         isAdult: Boolean(f.isAdult),
-        canPreviewInline: canPreviewInline(f.mimeType, f.originalName),
-        previewKind: getPreviewKind(f.originalName, f.mimeType),
+        sourceType: f.sourceType || 'upload',
+        ...(f.externalUrl ? { externalUrl: f.externalUrl } : {}),
+        ...(f.externalEmbedUrl ? { externalEmbedUrl: f.externalEmbedUrl } : {}),
+        ...(f.externalDownloadUrl ? { externalDownloadUrl: f.externalDownloadUrl } : {}),
+        canPreviewInline: getFileCanPreviewInline(f),
+        previewKind: getFilePreviewKind(f),
         streamToken: signToken({
           kind: 'owner_stream',
           uid,
@@ -1727,7 +2327,9 @@ async function startServer() {
       antiCapture: isAntiCaptureEnabled(uid),
       adultSettings: getOwnerAdultMeta(uid),
       seriesMeta: getOwnerSeriesMeta(uid),
+      brandName: getSiteBrandName(),
       isAdmin: isAdminRequest(req),
+      storage: computeSharedStorageSummary(),
     });
   });
 
@@ -1849,26 +2451,31 @@ async function startServer() {
       .filter((r) => r.ownerUid === uid)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
+    const isAdmin = isAdminRequest(req);
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.json({
-      isAdmin: isAdminRequest(req),
+      isAdmin,
       totalFiles: ownerFilesCount,
       totalShares: ownerShares.length,
       activeShares: ownerShares.filter(
         (s) => s.isActive && (!s.expiresAt || Date.now() <= Date.parse(s.expiresAt)),
       ).length,
-      totalShareUnlocks: ownerShares.reduce((sum, s) => sum + (s.accessCount || 0), 0),
+      // Only the verified admin account (shadowmind395@gmail.com) may inspect visitor/unlock metrics.
+      totalShareUnlocks: isAdmin
+        ? ownerShares.reduce((sum, s) => sum + (s.accessCount || 0), 0)
+        : null,
       openReportsCount: ownerReports.filter((r) => !r.resolved).length,
+      storage: computeSharedStorageSummary(),
       shares: ownerShares
         .map((s) => ({
           id: s.id,
           slug: s.slug,
           title: s.title,
-          accessCount: s.accessCount || 0,
-          lastAccessAt: s.lastAccessAt,
+          accessCount: isAdmin ? s.accessCount || 0 : null,
+          lastAccessAt: isAdmin ? s.lastAccessAt : null,
           isActive: s.isActive,
         }))
-        .sort((a, b) => b.accessCount - a.accessCount),
+        .sort((a, b) => (b.accessCount ?? 0) - (a.accessCount ?? 0)),
       reports: ownerReports,
     });
   });
@@ -1989,6 +2596,11 @@ async function startServer() {
 
       const folder = sanitizeFolderName(req.body?.folder);
       const isAdultFlag = req.body?.isAdult === 'true' || req.body?.isAdult === true;
+      const requestedCategory =
+        typeof req.body?.category === 'string' &&
+        VALID_MANUAL_CATEGORIES.has(req.body.category as FileCategory)
+          ? (req.body.category as FileCategory)
+          : null;
       const nowIso = new Date().toISOString();
       const nowMs = Date.now();
       const created: StoredFileRecord[] = [];
@@ -1996,6 +2608,7 @@ async function startServer() {
       let failedFileSize = 0;
 
       let uploadCommitted = false;
+      const uploadTarget = getUploadStorageTarget();
       try {
         for (const item of uploaded) {
           failedFileSize = item.size;
@@ -2003,10 +2616,10 @@ async function startServer() {
           const mimeType = resolveEffectiveMimeType(originalName, item.mimetype);
           const blobName = path.basename(item.filename);
 
-          if (s3Storage) {
+          if (uploadTarget) {
             failedStage = 's3_upload';
             await uploadFileToS3(
-              s3Storage,
+              uploadTarget.storage,
               item.path,
               resolveS3BlobKey(blobName),
               mimeType,
@@ -2020,11 +2633,12 @@ async function startServer() {
             originalName,
             mimeType,
             size: item.size,
-            category: categorizeFile(originalName, mimeType),
+            category: requestedCategory || categorizeFile(originalName, mimeType),
             folder,
             blobName,
             createdAt: nowIso,
             isAdult: isAdultFlag,
+            ...(uploadTarget ? { storageBackend: uploadTarget.backend } : {}),
           };
           created.push(record);
         }
@@ -2038,13 +2652,15 @@ async function startServer() {
         uploadCommitted = true;
       } catch (err) {
         console.error(
-          'S3 upload/persist failed:',
+          'Cloud upload/persist failed:',
           JSON.stringify({
             ...getS3ErrorMeta(err),
+            message: getSafeS3ErrorMessage(err) || undefined,
             stage: failedStage,
-            endpoint: s3Storage?.endpointHost ?? 'local',
-            region: s3Storage?.region ?? 'local',
-            bucket: s3Storage?.bucket ?? 'local',
+            backend: uploadTarget?.backend ?? 'local',
+            endpoint: uploadTarget?.storage.endpointHost ?? 'local',
+            region: uploadTarget?.storage.region ?? 'local',
+            bucket: uploadTarget?.storage.bucket ?? 'local',
             fileSize: failedFileSize,
           }),
         );
@@ -2052,11 +2668,12 @@ async function startServer() {
         for (const r of created) {
           const idx = store.files.findIndex((f) => f.id === r.id);
           if (idx !== -1) store.files.splice(idx, 1);
-          if (s3Storage) {
-            void s3Storage.client
+          const targetStorage = getStorageForFile(r);
+          if (targetStorage) {
+            void targetStorage.client
               .send(
                 new DeleteObjectCommand({
-                  Bucket: s3Storage.bucket,
+                  Bucket: targetStorage.bucket,
                   Key: resolveS3BlobKey(r.blobName),
                 }),
               )
@@ -2069,7 +2686,7 @@ async function startServer() {
         });
         return;
       } finally {
-        if (s3Storage) {
+        if (uploadTarget) {
           for (const item of uploaded) {
             const keepInCache =
               uploadCommitted && item.size > 0 && item.size <= MAX_CACHEABLE_FILE_BYTES;
@@ -2084,13 +2701,14 @@ async function startServer() {
       }
 
       res.status(201).json({
+        storage: computeSharedStorageSummary(),
         files: created.map((f) => ({
           id: f.id,
           ownerUid: f.ownerUid,
           originalName: f.originalName,
           mimeType: f.mimeType,
           size: f.size,
-          category: categorizeFile(f.originalName, f.mimeType),
+          category: f.category || categorizeFile(f.originalName, f.mimeType),
           folder: f.folder,
           createdAt: f.createdAt,
           isAdult: Boolean(f.isAdult),
@@ -2107,6 +2725,257 @@ async function startServer() {
     },
   );
 
+  app.post('/api/vault/external', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid!;
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'Ajoutez au moins un lien Google Drive ou externe valide.' });
+      return;
+    }
+    if (rawItems.length > 50) {
+      res.status(400).json({ error: 'Maximum 50 liens par ajout.' });
+      return;
+    }
+
+    const folder = sanitizeFolderName(req.body?.folder);
+    const isAdultFlag = req.body?.isAdult === true;
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const created: StoredFileRecord[] = [];
+    const errors: string[] = [];
+
+    for (const rawItem of rawItems) {
+      const rawUrl = typeof rawItem?.url === 'string' ? rawItem.url : '';
+      const rawTitle = typeof rawItem?.title === 'string' ? rawItem.title.trim() : '';
+      const rawKind = typeof rawItem?.kind === 'string' ? rawItem.kind.trim() : 'auto';
+      const parsed = parseExternalMediaUrl(rawUrl, rawKind, rawTitle);
+      if (!parsed) {
+        errors.push(rawUrl ? `Lien invalide : ${rawUrl.slice(0, 60)}` : 'Lien manquant');
+        continue;
+      }
+
+      const originalName = sanitizeFileName(rawTitle || parsed.defaultTitle);
+      created.push({
+        id: crypto.randomUUID(),
+        ownerUid: uid,
+        originalName,
+        mimeType: parsed.mimeType,
+        size: 0,
+        category: parsed.category,
+        folder,
+        blobName: '',
+        createdAt: nowIso,
+        isAdult: isAdultFlag,
+        sourceType: parsed.sourceType,
+        externalUrl: parsed.externalUrl,
+        externalEmbedUrl: parsed.externalEmbedUrl,
+        ...(parsed.externalDownloadUrl ? { externalDownloadUrl: parsed.externalDownloadUrl } : {}),
+        previewKindOverride: parsed.previewKind,
+      });
+    }
+
+    if (created.length === 0) {
+      res.status(400).json({
+        error: errors[0] || 'Aucun lien valide reconnu (utilisez un lien https:// ou Google Drive).',
+      });
+      return;
+    }
+
+    await syncStoreFromS3(true);
+    store.files.push(...created);
+    try {
+      await persistStore();
+    } catch (err) {
+      for (const r of created) {
+        const idx = store.files.findIndex((f) => f.id === r.id);
+        if (idx !== -1) store.files.splice(idx, 1);
+      }
+      res.status(502).json({ error: getFriendlyS3WriteError(err) });
+      return;
+    }
+
+    res.status(201).json({
+      skippedCount: errors.length,
+      storage: computeSharedStorageSummary(),
+      files: created.map((f) => ({
+        id: f.id,
+        ownerUid: f.ownerUid,
+        originalName: f.originalName,
+        mimeType: f.mimeType,
+        size: f.size,
+        category: f.category,
+        folder: f.folder,
+        createdAt: f.createdAt,
+        isAdult: Boolean(f.isAdult),
+        sourceType: f.sourceType || 'external',
+        externalUrl: f.externalUrl,
+        externalEmbedUrl: f.externalEmbedUrl,
+        externalDownloadUrl: f.externalDownloadUrl,
+        canPreviewInline: getFileCanPreviewInline(f),
+        previewKind: getFilePreviewKind(f),
+        streamToken: signToken({
+          kind: 'owner_stream',
+          uid,
+          fileId: f.id,
+          exp: nowMs + 60 * 60 * 1000,
+        }),
+      })),
+    });
+  });
+
+  app.post(
+    '/api/vault/files/:fileId/replace',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      upload.single('file')(req, res, (err) => {
+        if (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : 'Erreur lors du transfert.' });
+          return;
+        }
+        next();
+      });
+    },
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid!;
+      const item = req.file as Express.Multer.File | undefined;
+      if (!item) {
+        res.status(400).json({ error: 'Aucun fichier optimisé reçu.' });
+        return;
+      }
+
+      const uploadTarget = getUploadStorageTarget();
+      let newUploadedToS3 = false;
+      const newBlobName = path.basename(item.filename);
+
+      try {
+        await syncStoreFromS3(true);
+        const file = store.files.find((f) => f.id === req.params.fileId && f.ownerUid === uid);
+        if (!file) {
+          res.status(404).json({ error: 'Fichier introuvable.' });
+          return;
+        }
+        if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
+          res.status(400).json({ error: 'Les liens externes ne peuvent pas être remplacés par un fichier local.' });
+          return;
+        }
+
+        const prevBlobName = file.blobName;
+        const prevSize = file.size;
+        const prevMimeType = file.mimeType;
+        const prevBackend = file.storageBackend;
+        const nextMime = resolveEffectiveMimeType(file.originalName, item.mimetype);
+
+        if (uploadTarget) {
+          await uploadFileToS3(
+            uploadTarget.storage,
+            item.path,
+            resolveS3BlobKey(newBlobName),
+            nextMime,
+            item.size,
+          );
+          newUploadedToS3 = true;
+        }
+
+        file.blobName = newBlobName;
+        file.size = item.size;
+        file.mimeType = nextMime;
+        if (uploadTarget) {
+          file.storageBackend = uploadTarget.backend;
+        }
+
+        try {
+          await persistStore();
+        } catch (err) {
+          file.blobName = prevBlobName;
+          file.size = prevSize;
+          file.mimeType = prevMimeType;
+          file.storageBackend = prevBackend;
+          if (newUploadedToS3 && uploadTarget) {
+            void uploadTarget.storage.client
+              .send(
+                new DeleteObjectCommand({
+                  Bucket: uploadTarget.storage.bucket,
+                  Key: resolveS3BlobKey(newBlobName),
+                }),
+              )
+              .catch(() => {});
+          }
+          res.status(502).json({ error: getFriendlyS3WriteError(err) });
+          return;
+        }
+
+        // Delete the old blob ONLY after the new compressed blob and store.json are safely committed.
+        if (prevBlobName && prevBlobName !== newBlobName) {
+          const oldStorage = getStorageForFile({ storageBackend: prevBackend });
+          if (oldStorage) {
+            void oldStorage.client
+              .send(
+                new DeleteObjectCommand({
+                  Bucket: oldStorage.bucket,
+                  Key: resolveS3BlobKey(prevBlobName),
+                }),
+              )
+              .catch(() => {});
+          }
+          try {
+            const oldLocal = resolveBlobPath(prevBlobName);
+            if (fs.existsSync(oldLocal)) {
+              await fs.promises.unlink(oldLocal);
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        res.json({
+          savedBytes: Math.max(0, prevSize - item.size),
+          storage: computeSharedStorageSummary(),
+          file: {
+            id: file.id,
+            ownerUid: file.ownerUid,
+            originalName: file.originalName,
+            mimeType: file.mimeType,
+            size: file.size,
+            category: file.category || categorizeFile(file.originalName, file.mimeType),
+            folder: file.folder,
+            createdAt: file.createdAt,
+            isAdult: Boolean(file.isAdult),
+            sourceType: file.sourceType || 'upload',
+            canPreviewInline: getFileCanPreviewInline(file),
+            previewKind: getFilePreviewKind(file),
+            streamToken: signToken({
+              kind: 'owner_stream',
+              uid,
+              fileId: file.id,
+              exp: Date.now() + 60 * 60 * 1000,
+            }),
+          },
+        });
+      } catch (err) {
+        if (newUploadedToS3 && uploadTarget) {
+          void uploadTarget.storage.client
+            .send(
+              new DeleteObjectCommand({
+                Bucket: uploadTarget.storage.bucket,
+                Key: resolveS3BlobKey(newBlobName),
+              }),
+            )
+            .catch(() => {});
+        }
+        res.status(502).json({ error: getFriendlyS3WriteError(err) });
+      } finally {
+        if (uploadTarget) {
+          const keepLocal = item.size > 0 && item.size <= MAX_CACHEABLE_FILE_BYTES;
+          if (!keepLocal) {
+            await fs.promises.unlink(item.path).catch(() => {});
+          } else {
+            void pruneLocalBlobCache();
+          }
+        }
+      }
+    },
+  );
+
   app.patch('/api/vault/files/:fileId', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
     await syncStoreFromS3(true);
     const uid = req.authUid!;
@@ -2119,6 +2988,7 @@ async function startServer() {
     const prevName = file.originalName;
     const prevFolder = file.folder;
     const prevIsAdult = file.isAdult;
+    const prevCategory = file.category;
 
     if (typeof req.body?.originalName === 'string' && req.body.originalName.trim()) {
       file.originalName = sanitizeFileName(req.body.originalName);
@@ -2129,15 +2999,24 @@ async function startServer() {
     if (typeof req.body?.isAdult === 'boolean') {
       file.isAdult = req.body.isAdult;
     }
+    if (typeof req.body?.category === 'string') {
+      const nextCat = req.body.category.trim().toLowerCase();
+      if (nextCat === 'auto') {
+        file.category = categorizeFile(file.originalName, file.mimeType);
+      } else if (VALID_MANUAL_CATEGORIES.has(nextCat as FileCategory)) {
+        file.category = nextCat as FileCategory;
+      }
+    }
 
     try {
       await persistStore();
-    } catch {
+    } catch (err) {
       file.originalName = prevName;
       file.folder = prevFolder;
       file.isAdult = prevIsAdult;
+      file.category = prevCategory;
       res.status(502).json({
-        error: 'Impossible d’enregistrer la modification sur le stockage.',
+        error: getFriendlyS3WriteError(err),
       });
       return;
     }
@@ -2149,12 +3028,16 @@ async function startServer() {
         originalName: file.originalName,
         mimeType: file.mimeType,
         size: file.size,
-        category: categorizeFile(file.originalName, file.mimeType),
+        category: file.category || categorizeFile(file.originalName, file.mimeType),
         folder: file.folder,
         createdAt: file.createdAt,
         isAdult: Boolean(file.isAdult),
-        canPreviewInline: canPreviewInline(file.mimeType, file.originalName),
-        previewKind: getPreviewKind(file.originalName, file.mimeType),
+        sourceType: file.sourceType || 'upload',
+        ...(file.externalUrl ? { externalUrl: file.externalUrl } : {}),
+        ...(file.externalEmbedUrl ? { externalEmbedUrl: file.externalEmbedUrl } : {}),
+        ...(file.externalDownloadUrl ? { externalDownloadUrl: file.externalDownloadUrl } : {}),
+        canPreviewInline: getFileCanPreviewInline(file),
+        previewKind: getFilePreviewKind(file),
       },
     });
   });
@@ -2190,29 +3073,35 @@ async function startServer() {
       return;
     }
 
-    if (s3Storage) {
+    const isExternalRecord =
+      removed.sourceType === 'gdrive' || removed.sourceType === 'external' || !removed.blobName;
+
+    if (!isExternalRecord) {
+      const deleteStorage = getStorageForFile(removed);
+      if (deleteStorage) {
+        try {
+          await deleteStorage.client.send(
+            new DeleteObjectCommand({
+              Bucket: deleteStorage.bucket,
+              Key: resolveS3BlobKey(removed.blobName),
+            }),
+          );
+        } catch {
+          // Ignore cleanup error if already missing
+        }
+      }
+
       try {
-        await s3Storage.client.send(
-          new DeleteObjectCommand({
-            Bucket: s3Storage.bucket,
-            Key: resolveS3BlobKey(removed.blobName),
-          }),
-        );
+        const blobPath = resolveBlobPath(removed.blobName);
+        if (fs.existsSync(blobPath)) {
+          await fs.promises.unlink(blobPath);
+        }
       } catch {
         // Ignore cleanup error if already missing
       }
     }
 
-    try {
-      const blobPath = resolveBlobPath(removed.blobName);
-      if (fs.existsSync(blobPath)) {
-        await fs.promises.unlink(blobPath);
-      }
-    } catch {
-      // Ignore cleanup error if already missing
-    }
-
-    res.json({ deleted: true });
+    res.json({ deleted: true, storage: computeSharedStorageSummary() });
   });
 
   app.get('/api/vault/files/:fileId/content', async (req: Request, res: Response) => {
@@ -2230,7 +3119,8 @@ async function startServer() {
         const decoded = await adminAuth.verifyIdToken(
           req.headers.authorization.slice('Bearer '.length).trim(),
         );
-        uid = decoded.uid;
+        const email = typeof decoded.email === 'string' ? decoded.email : undefined;
+        uid = isAllowedOwnerEmail(email, decoded.email_verified === true) ? decoded.uid : null;
       } catch {
         uid = null;
       }
@@ -2245,6 +3135,16 @@ async function startServer() {
     const file = store.files.find((f) => f.id === fileId && f.ownerUid === uid);
     if (!file) {
       res.status(404).json({ error: 'Fichier introuvable.' });
+      return;
+    }
+
+    if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
+      const target = file.externalEmbedUrl || file.externalUrl;
+      if (target) {
+        res.redirect(302, target);
+        return;
+      }
+      res.status(400).json({ error: 'Ce fichier est hébergé sur un lien externe.' });
       return;
     }
 
@@ -2477,6 +3377,7 @@ async function startServer() {
 
     res.json({
       exists: true,
+      brandName: getSiteBrandName(),
       title: share.title,
       ownerName: share.ownerName,
       lockType: share.lockType,
@@ -2548,9 +3449,8 @@ async function startServer() {
     failedVerifyAttempts.delete(clientKey);
     share.accessCount += 1;
     share.lastAccessAt = new Date(now).toISOString();
-    await persistStore().catch(() => {
-      console.error('Failed to persist share access counter.');
-    });
+    // Batch counter persistence (at most once per minute) so unlocks stay instant and never spam Backblaze B2 writes.
+    scheduleAnalyticsFlush();
 
     const exp = now + 2 * 60 * 60 * 1000; // 2-hour unlocked session in memory
     const accessToken = signToken({
@@ -2710,13 +3610,14 @@ async function startServer() {
             originalName: f.originalName,
             mimeType: f.mimeType,
             size: f.size,
-            category: categorizeFile(f.originalName, f.mimeType),
+            category: f.category || categorizeFile(f.originalName, f.mimeType),
             folder: f.folder,
             createdAt: f.createdAt,
             canPreviewInline: false,
-            previewKind: getPreviewKind(f.originalName, f.mimeType),
+            previewKind: getFilePreviewKind(f),
             isAdult: true,
             isLockedAdult: true,
+            sourceType: f.sourceType || 'upload',
             mediaToken: '',
           };
         }
@@ -2725,13 +3626,17 @@ async function startServer() {
           originalName: f.originalName,
           mimeType: f.mimeType,
           size: f.size,
-          category: categorizeFile(f.originalName, f.mimeType),
+          category: f.category || categorizeFile(f.originalName, f.mimeType),
           folder: f.folder,
           createdAt: f.createdAt,
-          canPreviewInline: canPreviewInline(f.mimeType, f.originalName),
-          previewKind: getPreviewKind(f.originalName, f.mimeType),
+          canPreviewInline: getFileCanPreviewInline(f),
+          previewKind: getFilePreviewKind(f),
           isAdult: isAdultFile,
           isLockedAdult: false,
+          sourceType: f.sourceType || 'upload',
+          ...(f.externalUrl ? { externalUrl: f.externalUrl } : {}),
+          ...(f.externalEmbedUrl ? { externalEmbedUrl: f.externalEmbedUrl } : {}),
+          ...(f.externalDownloadUrl ? { externalDownloadUrl: f.externalDownloadUrl } : {}),
           mediaToken: signToken({
             kind: 'share_media',
             slug: share.slug,
@@ -2762,6 +3667,7 @@ async function startServer() {
     }
 
     res.json({
+      brandName: getSiteBrandName(),
       title: share.title,
       ownerName: share.ownerName,
       allowDownloads: isDownloadsAllowed(share.ownerUid),
@@ -2918,6 +3824,16 @@ async function startServer() {
       }
     }
 
+    if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
+      const target = file.externalEmbedUrl || file.externalUrl;
+      if (target) {
+        res.redirect(302, target);
+        return;
+      }
+      res.status(400).json({ error: 'Ce fichier est hébergé sur un lien externe.' });
+      return;
+    }
+
     const forceDownload = req.query.download === '1';
     if (forceDownload && !isDownloadsAllowed(share.ownerUid)) {
       res.status(403).json({
@@ -2976,7 +3892,7 @@ async function startServer() {
 
   const PORT = Number(process.env.PORT || 3000);
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Voûte server running on http://0.0.0.0:${PORT} (storage: ${s3Storage ? 's3' : 'local'})`);
+    console.log(`Voûte server running on http://0.0.0.0:${PORT} (storage: ${getStorageModeLabel()})`);
   });
 }
 

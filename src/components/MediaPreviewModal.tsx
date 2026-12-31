@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  ExternalLink,
   EyeOff,
   FileText,
   Film,
@@ -26,6 +27,7 @@ import {
 } from 'lucide-react';
 import { categoryLabel, formatBytes, formatDate, formatDuration } from '../utils/format';
 import { getReadingProgress, saveReadingProgress } from '../utils/readingProgress';
+import { formatFileSizeOrSource } from '../utils/externalLinks';
 import { findAdjacentEpisode } from '../utils/series';
 import { findMatchingSubtitle, srtToVtt } from '../utils/subtitles';
 import { useAntiCapture } from '../utils/useAntiCapture';
@@ -33,7 +35,7 @@ import { ComicArchiveReader } from './ComicArchiveReader';
 import { HtmlArtifactReader } from './HtmlArtifactReader';
 import { OfficeDocumentReader } from './OfficeDocumentReader';
 import { PdfWebtoonReader } from './PdfWebtoonReader';
-import type { FileCategory, PreviewKind } from '../types';
+import type { FileCategory, FileSourceType, PreviewKind } from '../types';
 
 export interface PreviewableItem {
   id: string;
@@ -46,6 +48,10 @@ export interface PreviewableItem {
   canPreviewInline: boolean;
   previewKind: PreviewKind;
   isAdult?: boolean;
+  sourceType?: FileSourceType;
+  externalUrl?: string;
+  externalEmbedUrl?: string;
+  externalDownloadUrl?: string;
   inlineUrl: string;
   inlineTextUrl: string;
   downloadUrl: string;
@@ -141,7 +147,9 @@ async function diagnoseMediaLoadFailure(
   kind: 'image' | 'video' | 'audio',
 ): Promise<string> {
   try {
-    const res = await fetch(url, {
+    const diagUrl = new URL(url, window.location.origin);
+    diagUrl.searchParams.set('proxy', '1');
+    const res = await fetch(diagUrl.toString(), {
       method: 'GET',
       headers: { Range: 'bytes=0-15' },
     });
@@ -538,7 +546,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               <span aria-hidden="true">·</span>
               <span>{item.folder}</span>
               <span aria-hidden="true">·</span>
-              <span>{formatBytes(item.size)}</span>
+              <span>{formatFileSizeOrSource(item.size, item.sourceType)}</span>
               <span aria-hidden="true" className="hidden sm:inline">
                 ·
               </span>
@@ -657,10 +665,12 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               <span className="hidden sm:inline">Plein écran</span>
             </button>
 
-            {allowDownloads && (
+            {allowDownloads && item.downloadUrl && (
               <a
                 href={item.downloadUrl}
-                download={item.originalName}
+                download={item.sourceType === 'upload' || !item.sourceType ? item.originalName : undefined}
+                target={item.sourceType === 'gdrive' || item.sourceType === 'external' ? '_blank' : undefined}
+                rel={item.sourceType === 'gdrive' || item.sourceType === 'external' ? 'noopener noreferrer' : undefined}
                 className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-4 h-4" />
@@ -719,7 +729,59 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           </button>
         )}
 
-        {item.previewKind === 'html' ? (
+        {item.previewKind === 'embed' ? (
+          <div className="w-full h-full flex flex-col items-center justify-center p-3 sm:p-6 gap-3 overflow-hidden">
+            <div className="relative flex-1 min-h-0 w-full max-w-5xl rounded-xl overflow-hidden border border-slate-800 bg-black">
+              <iframe
+                key={`${item.id}-${retryToken}`}
+                src={item.externalEmbedUrl || item.inlineUrl}
+                title={item.originalName}
+                allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                allowFullScreen
+                referrerPolicy="no-referrer"
+                className="w-full h-full border-0 bg-black"
+              />
+            </div>
+            <div className="w-full max-w-5xl flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl shrink-0">
+              <div className="flex items-center gap-2 text-xs text-slate-300 min-w-0">
+                <span className="px-2 py-0.5 text-[10px] font-semibold bg-blue-600/25 text-blue-300 border border-blue-500/40 rounded shrink-0">
+                  {formatFileSizeOrSource(item.size, item.sourceType)}
+                </span>
+                {item.externalUrl && (
+                  <a
+                    href={item.externalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white underline truncate"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                    <span>Ouvrir la source</span>
+                  </a>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={!hasPrev}
+                  onClick={() => hasPrev && onChangeIndex(prevTargetIndex)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed rounded-lg transition-colors"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Ép. préc.</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasNext}
+                  onClick={() => hasNext && onChangeIndex(nextTargetIndex)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-35 disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed rounded-lg transition-colors"
+                >
+                  <span>Ép. suiv.</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : item.previewKind === 'html' ? (
           <HtmlArtifactReader
             inlineTextUrl={item.inlineTextUrl}
             downloadUrl={item.downloadUrl}

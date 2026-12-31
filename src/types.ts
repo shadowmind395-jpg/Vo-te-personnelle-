@@ -4,7 +4,10 @@ export type FileCategory =
   | 'audio'
   | 'document'
   | 'webtoon'
+  | 'manga'
   | 'other';
+
+export type FileSourceType = 'upload' | 'gdrive' | 'external';
 
 export type PreviewKind =
   | 'image'
@@ -16,6 +19,7 @@ export type PreviewKind =
   | 'cbz'
   | 'office'
   | 'epub'
+  | 'embed'
   | 'none';
 
 export type LockType = 'pin' | 'password';
@@ -41,6 +45,10 @@ export interface VaultFile {
   canPreviewInline: boolean;
   previewKind: PreviewKind;
   isAdult?: boolean;
+  sourceType?: FileSourceType;
+  externalUrl?: string;
+  externalEmbedUrl?: string;
+  externalDownloadUrl?: string;
 }
 
 export interface ShareLink {
@@ -61,6 +69,7 @@ export interface ShareLink {
 
 export interface PublicShareInfo {
   exists: boolean;
+  brandName?: string;
   title: string;
   ownerName: string;
   lockType: LockType;
@@ -82,6 +91,18 @@ export interface SharedFileItem {
   previewKind: PreviewKind;
   isAdult?: boolean;
   isLockedAdult?: boolean;
+  sourceType?: FileSourceType;
+  externalUrl?: string;
+  externalEmbedUrl?: string;
+  externalDownloadUrl?: string;
+}
+
+export interface StorageSummary {
+  b2UsedBytes: number;
+  b2QuotaBytes: number;
+  b2FileCount: number;
+  gdriveCount: number;
+  externalCount: number;
 }
 
 export interface VaultProfile {
@@ -118,13 +139,14 @@ export interface OwnerStatsSummary {
   totalFiles: number;
   totalShares: number;
   activeShares: number;
-  totalShareUnlocks: number;
+  totalShareUnlocks: number | null;
   openReportsCount: number;
+  storage?: StorageSummary;
   shares: Array<{
     id: string;
     slug: string;
     title: string;
-    accessCount: number;
+    accessCount: number | null;
     lastAccessAt: string | null;
     isActive: boolean;
   }>;
@@ -156,4 +178,3 @@ export interface AdminStatsSummary {
   }>;
   recentReports: BrokenFileReport[];
 }
-

@@ -56,13 +56,15 @@ export function categoryLabel(category: string): string {
     case 'photo':
       return 'Photo';
     case 'video':
-      return 'Vidéo';
+      return 'Anime';
     case 'audio':
       return 'Audio';
     case 'document':
       return 'Document';
     case 'webtoon':
       return 'Webtoon';
+    case 'manga':
+      return 'Manga';
     default:
       return 'Fichier';
   }

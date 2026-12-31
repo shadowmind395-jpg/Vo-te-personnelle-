@@ -1,0 +1,70 @@
+import { formatBytes } from './format';
+import type { FileSourceType } from '../types';
+
+export const ALLOWED_EDITOR_EMAILS = [
+  'tagnanfoinaismael@gmail.com',
+  'shadowmind395@gmail.com',
+  'apppostboostai@gmail.com',
+] as const;
+
+export const ADMIN_EMAIL = 'shadowmind395@gmail.com';
+
+export function formatFileSizeOrSource(
+  size: number,
+  sourceType?: FileSourceType,
+): string {
+  if (sourceType === 'gdrive') return 'Google Drive';
+  if (sourceType === 'external') return 'Lien externe';
+  return formatBytes(size);
+}
+
+export function detectExternalProviderLabel(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'drive.google.com' || host === 'docs.google.com') return 'Google Drive';
+    if (host.includes('youtube.com') || host === 'youtu.be') return 'YouTube';
+    if (host.includes('dailymotion.com') || host === 'dai.ly') return 'Dailymotion';
+    if (host.includes('streamtape.')) return 'Streamtape';
+    if (host.includes('sibnet.ru')) return 'Sibnet';
+    if (host.includes('ok.ru')) return 'OK.ru';
+    if (host.includes('vk.com')) return 'VK';
+    if (/\.(mp4|m4v|webm|mov|ogv)(\?|#|$)/i.test(parsed.pathname)) return 'Vidéo directe';
+    if (/\.(mp3|m4a|ogg|wav)(\?|#|$)/i.test(parsed.pathname)) return 'Audio direct';
+    if (/\.(jpg|jpeg|png|webp|gif|avif)(\?|#|$)/i.test(parsed.pathname)) return 'Image directe';
+    return 'Lecteur externe';
+  } catch {
+    return null;
+  }
+}
+
+export function resolveItemPreviewUrls(
+  baseApiUrl: string,
+  file: {
+    sourceType?: FileSourceType;
+    externalUrl?: string;
+    externalEmbedUrl?: string;
+    externalDownloadUrl?: string;
+  },
+): {
+  inlineUrl: string;
+  inlineTextUrl: string;
+  downloadUrl: string;
+} {
+  if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
+    const inline = file.externalEmbedUrl || file.externalUrl || '';
+    return {
+      inlineUrl: inline,
+      inlineTextUrl: inline,
+      downloadUrl: file.externalDownloadUrl || file.externalUrl || '',
+    };
+  }
+  return {
+    inlineUrl: baseApiUrl,
+    inlineTextUrl: `${baseApiUrl}&inline=text`,
+    downloadUrl: `${baseApiUrl}&download=1`,
+  };
+}

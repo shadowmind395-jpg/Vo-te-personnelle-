@@ -11,7 +11,7 @@ import {
   ShieldCheck,
   Users,
 } from 'lucide-react';
-import { formatDate } from '../utils/format';
+import { formatBytes, formatDate } from '../utils/format';
 import type {
   AdminStatsSummary,
   BrokenFileReport,
@@ -198,8 +198,55 @@ export const StatsPanel: React.FC<StatsPanelProps> = ({ getIdToken }) => {
         </div>
       )}
 
+      {/* Owner Storage Meter */}
+      {ownerStats.storage && (
+        <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-slate-900">
+              Espace partagé Backblaze B2 (gratuit)
+            </span>
+            <span className="font-mono text-slate-700 tabular-nums">
+              {formatBytes(ownerStats.storage.b2UsedBytes)} /{' '}
+              {formatBytes(ownerStats.storage.b2QuotaBytes)}
+            </span>
+          </div>
+          {(() => {
+            const pct = Math.min(
+              100,
+              Math.round(
+                (ownerStats.storage.b2UsedBytes / Math.max(1, ownerStats.storage.b2QuotaBytes)) *
+                  100,
+              ),
+            );
+            const barColor =
+              pct >= 95 ? 'bg-red-600' : pct >= 80 ? 'bg-amber-500' : 'bg-blue-600';
+            return (
+              <>
+                <div className="h-2.5 w-full bg-slate-100 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full transition-all rounded-full ${barColor}`}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 tabular-nums">
+                  <span>
+                    {pct}% utilisé · {ownerStats.storage.b2FileCount} fichier(s) sur Backblaze B2
+                  </span>
+                  <span>
+                    {ownerStats.storage.gdriveCount} sur Google Drive ·{' '}
+                    {ownerStats.storage.externalCount} lien(s) externe(s) (0 Go B2)
+                  </span>
+                </div>
+              </>
+            );
+          })()}
+        </section>
+      )}
+
       {/* Owner KPIs */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div
+        className={`grid grid-cols-2 ${ownerStats.isAdmin ? 'lg:grid-cols-4' : 'lg:grid-cols-3'} gap-4`}
+      >
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center gap-2 text-xs text-slate-500 mb-2">
             <FolderOpen className="w-4 h-4 text-blue-600" />
@@ -223,15 +270,17 @@ export const StatsPanel: React.FC<StatsPanelProps> = ({ getIdToken }) => {
           </p>
         </div>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="flex items-center gap-2 text-xs text-slate-500 mb-2">
-            <Eye className="w-4 h-4 text-indigo-600" />
-            <span>Déverrouillages reçus</span>
+        {ownerStats.isAdmin && (
+          <div className="bg-white border border-slate-200 rounded-xl p-4">
+            <div className="flex items-center gap-2 text-xs text-slate-500 mb-2">
+              <Eye className="w-4 h-4 text-indigo-600" />
+              <span>Déverrouillages reçus</span>
+            </div>
+            <p className="text-2xl font-bold text-slate-900 tabular-nums">
+              {ownerStats.totalShareUnlocks ?? 0}
+            </p>
           </div>
-          <p className="text-2xl font-bold text-slate-900 tabular-nums">
-            {ownerStats.totalShareUnlocks}
-          </p>
-        </div>
+        )}
 
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center gap-2 text-xs text-slate-500 mb-2">
@@ -254,7 +303,9 @@ export const StatsPanel: React.FC<StatsPanelProps> = ({ getIdToken }) => {
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200">
           <h3 className="text-sm font-semibold text-slate-900">
-            Performance de vos liens partagés
+            {ownerStats.isAdmin
+              ? 'Performance de vos liens partagés'
+              : 'Vos liens partagés'}
           </h3>
         </div>
         {ownerStats.shares.length === 0 ? (
@@ -268,8 +319,12 @@ export const StatsPanel: React.FC<StatsPanelProps> = ({ getIdToken }) => {
                 <tr className="border-b border-slate-100 text-slate-500 font-medium">
                   <th className="py-2.5 px-5">Lien</th>
                   <th className="py-2.5 px-3">Statut</th>
-                  <th className="py-2.5 px-3 text-right">Déverrouillages</th>
-                  <th className="py-2.5 px-5 text-right">Dernier accès</th>
+                  {ownerStats.isAdmin && (
+                    <>
+                      <th className="py-2.5 px-3 text-right">Déverrouillages</th>
+                      <th className="py-2.5 px-5 text-right">Dernier accès</th>
+                    </>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -290,12 +345,16 @@ export const StatsPanel: React.FC<StatsPanelProps> = ({ getIdToken }) => {
                         {s.isActive ? 'Actif' : 'Désactivé'}
                       </span>
                     </td>
-                    <td className="py-2.5 px-3 text-right font-semibold text-slate-900 tabular-nums">
-                      {s.accessCount}
-                    </td>
-                    <td className="py-2.5 px-5 text-right text-slate-500 tabular-nums whitespace-nowrap">
-                      {s.lastAccessAt ? formatDate(s.lastAccessAt) : '—'}
-                    </td>
+                    {ownerStats.isAdmin && (
+                      <>
+                        <td className="py-2.5 px-3 text-right font-semibold text-slate-900 tabular-nums">
+                          {s.accessCount ?? 0}
+                        </td>
+                        <td className="py-2.5 px-5 text-right text-slate-500 tabular-nums whitespace-nowrap">
+                          {s.lastAccessAt ? formatDate(s.lastAccessAt) : '—'}
+                        </td>
+                      </>
+                    )}
                   </tr>
                 ))}
               </tbody>

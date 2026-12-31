@@ -8,15 +8,17 @@ import {
   Play,
   X,
 } from 'lucide-react';
-import { formatBytes, formatDuration, isNewFile } from '../utils/format';
+import { formatDuration, isNewFile } from '../utils/format';
+import { formatFileSizeOrSource } from '../utils/externalLinks';
 import {
   hasInProgressState,
   isItemCompleted,
   ReadingProgressEntry,
 } from '../utils/readingProgress';
 import { parseSeriesInfo, SeriesCapableItem, SeriesGroup } from '../utils/series';
+import type { FileSourceType } from '../types';
 
-interface SeriesModalProps<T extends SeriesCapableItem & { size: number }> {
+interface SeriesModalProps<T extends SeriesCapableItem & { size: number; sourceType?: FileSourceType }> {
   series: SeriesGroup<T>;
   progressMap: Record<string, ReadingProgressEntry>;
   onClose: () => void;
@@ -29,9 +31,10 @@ interface SeriesModalProps<T extends SeriesCapableItem & { size: number }> {
   initialCoverFileId?: string;
   availableImageFiles?: Array<{ id: string; originalName: string }>;
   onSaveMeta?: (meta: { coverFileId?: string; synopsis?: string }) => Promise<void>;
+  mythosDark?: boolean;
 }
 
-export function SeriesModal<T extends SeriesCapableItem & { size: number }>({
+export function SeriesModal<T extends SeriesCapableItem & { size: number; sourceType?: FileSourceType }>({
   series,
   progressMap,
   onClose,
@@ -44,6 +47,7 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number }>({
   initialCoverFileId,
   availableImageFiles = [],
   onSaveMeta,
+  mythosDark = false,
 }: SeriesModalProps<T>) {
   const [editingMeta, setEditingMeta] = useState(false);
   const [coverDraft, setCoverDraft] = useState(initialCoverFileId || '');
@@ -96,59 +100,94 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number }>({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={series.title}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl max-h-[85vh] bg-white rounded-2xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+        className={`w-full max-w-2xl max-h-[88vh] rounded-t-2xl sm:rounded-2xl border shadow-2xl flex flex-col overflow-hidden ${
+          mythosDark
+            ? 'bg-[#141821] border-[#232938] text-[#F3F4F6]'
+            : 'bg-white border-slate-200'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Optional Cover Banner */}
         {coverUrl && !series.isLockedAdult && (
-          <div className="relative h-36 w-full bg-slate-900 overflow-hidden shrink-0">
+          <div className="relative h-40 w-full bg-[#0B0D12] overflow-hidden shrink-0">
             <img
               src={coverUrl}
               alt={series.title}
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover opacity-90"
             />
-            <div className="absolute inset-0 bg-gradient-to-t from-slate-950/70 via-slate-950/15 to-transparent" />
+            <div
+              className={`absolute inset-0 bg-gradient-to-t ${
+                mythosDark
+                  ? 'from-[#141821] via-[#141821]/40 to-transparent'
+                  : 'from-slate-950/70 via-slate-950/15 to-transparent'
+              }`}
+            />
           </div>
         )}
 
         {/* Header */}
-        <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-4 bg-slate-50/70">
+        <div
+          className={`px-5 py-4 border-b flex items-start justify-between gap-4 ${
+            mythosDark
+              ? 'border-[#232938] bg-[#141821]'
+              : 'border-slate-200 bg-slate-50/70'
+          }`}
+        >
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2 mb-1">
-              <h3 className="text-lg font-bold text-slate-900 truncate">
+              <h3
+                className={`text-lg font-bold truncate ${
+                  mythosDark ? 'text-[#F3F4F6]' : 'text-slate-900'
+                }`}
+              >
                 {series.title}
               </h3>
               {series.isAdult && (
-                <span className="px-2 py-0.5 text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200 rounded-full">
+                <span
+                  className={`text-[11px] font-semibold ${
+                    mythosDark ? 'text-[#E63946]' : 'text-rose-700'
+                  }`}
+                >
                   18+
                 </span>
               )}
               {series.hasNew && (
-                <span className="px-2 py-0.5 text-[10px] font-semibold bg-blue-100 text-blue-700 rounded-full">
+                <span
+                  className={`text-[11px] font-semibold ${
+                    mythosDark ? 'text-[#F4B400]' : 'text-blue-700'
+                  }`}
+                >
                   Nouveau
                 </span>
               )}
-              {!series.isLockedAdult && unwatchedCount > 0 && completedCount > 0 && (
-                <span className="px-2 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-800 rounded-full tabular-nums">
-                  {unwatchedCount} non vu{unwatchedCount > 1 ? 's' : ''}
-                </span>
-              )}
             </div>
-            <p className="text-xs text-slate-500 tabular-nums">
-              {series.items.length} épisode{series.items.length > 1 ? 's' : ''} / chapitre{series.items.length > 1 ? 's' : ''}
+            <p
+              className={`text-xs tabular-nums ${
+                mythosDark ? 'text-[#A0A8B8]' : 'text-slate-500'
+              }`}
+            >
+              {series.items.length} {series.category === 'video' ? 'épisode' : 'chapitre'}
+              {series.items.length > 1 ? 's' : ''}
               {series.folder && series.folder !== 'Général' ? ` · ${series.folder}` : ''}
               {completedCount > 0 ? ` · ${completedCount}/${series.items.length} terminé${completedCount > 1 ? 's' : ''}` : ''}
+              {!series.isLockedAdult && unwatchedCount > 0 && completedCount > 0
+                ? ` · ${unwatchedCount} restant${unwatchedCount > 1 ? 's' : ''}`
+                : ''}
             </p>
             {synopsis && !editingMeta && (
-              <p className="text-xs text-slate-600 mt-2 leading-relaxed line-clamp-3">
+              <p
+                className={`text-xs mt-2 leading-relaxed line-clamp-3 ${
+                  mythosDark ? 'text-[#A0A8B8]' : 'text-slate-600'
+                }`}
+              >
                 {synopsis}
               </p>
             )}
@@ -160,10 +199,14 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number }>({
                 onClick={onToggleFavorite}
                 aria-label={isFavorite ? 'Retirer des favoris' : 'Ajouter aux favoris'}
                 title={isFavorite ? 'Retirer des favoris' : 'Ajouter aux favoris'}
-                className={`p-2 rounded-lg transition-colors ${
+                className={`p-2.5 min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg transition-colors ${
                   isFavorite
-                    ? 'text-rose-600 bg-rose-50 hover:bg-rose-100'
-                    : 'text-slate-400 hover:text-rose-600 hover:bg-slate-200/70'
+                    ? mythosDark
+                      ? 'text-[#F4B400] bg-[#F4B400]/10 hover:bg-[#F4B400]/20'
+                      : 'text-rose-600 bg-rose-50 hover:bg-rose-100'
+                    : mythosDark
+                      ? 'text-[#A0A8B8] hover:text-[#F4B400] hover:bg-[#1B202C]'
+                      : 'text-slate-400 hover:text-rose-600 hover:bg-slate-200/70'
                 }`}
               >
                 <Heart className={`w-4 h-4 ${isFavorite ? 'fill-current' : ''}`} />
@@ -189,7 +232,11 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number }>({
               type="button"
               onClick={onClose}
               aria-label="Fermer"
-              className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 rounded-lg transition-colors"
+              className={`p-2.5 min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg transition-colors ${
+                mythosDark
+                  ? 'text-[#A0A8B8] hover:text-[#F3F4F6] hover:bg-[#1B202C]'
+                  : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+              }`}
             >
               <X className="w-5 h-5" />
             </button>
@@ -269,28 +316,56 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number }>({
 
         {/* Quick Resume Bar */}
         {resumeItem && !series.isLockedAdult && (
-          <div className="px-5 py-3 border-b border-slate-100 bg-blue-50/60 flex items-center justify-between gap-3">
+          <div
+            className={`px-5 py-3 border-b flex items-center justify-between gap-3 ${
+              mythosDark
+                ? 'border-[#232938] bg-[#0B0D12]/60'
+                : 'border-slate-100 bg-blue-50/60'
+            }`}
+          >
             <div className="min-w-0">
-              <p className="text-[11px] font-semibold text-blue-700 uppercase tracking-wide">
+              <p
+                className={`text-[11px] font-semibold ${
+                  mythosDark ? 'text-[#F4B400]' : 'text-blue-700'
+                }`}
+              >
                 {hasResume ? 'Reprendre la lecture' : 'Commencer'}
               </p>
-              <p className="text-xs text-slate-700 truncate font-medium">
+              <p
+                className={`text-xs truncate font-medium ${
+                  mythosDark ? 'text-[#F3F4F6]' : 'text-slate-700'
+                }`}
+              >
                 {resumeItem.originalName}
               </p>
             </div>
             <button
               type="button"
               onClick={() => onSelectItem(resumeItem)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors shrink-0"
+              className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded-lg transition-colors shrink-0 ${
+                mythosDark
+                  ? 'bg-[#E63946] hover:bg-[#FF2E4C]'
+                  : 'bg-blue-600 hover:bg-blue-700'
+              }`}
             >
               <Play className="w-3.5 h-3.5 fill-current" />
-              <span>{hasResume ? 'Reprendre' : 'Lire'}</span>
+              <span>
+                {hasResume
+                  ? 'Reprendre'
+                  : series.category === 'video'
+                    ? 'Regarder'
+                    : 'Lire'}
+              </span>
             </button>
           </div>
         )}
 
         {/* Episode List */}
-        <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+        <div
+          className={`flex-1 overflow-y-auto divide-y ${
+            mythosDark ? 'divide-[#232938]' : 'divide-slate-100'
+          }`}
+        >
           {(() => {
             const parsedList = series.items.map((ep) => ({
               ep,
@@ -324,24 +399,40 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number }>({
               return (
                 <React.Fragment key={ep.id}>
                   {showSeasonHeader && effectiveSeason !== null && (
-                    <div className="sticky top-0 z-10 px-5 py-2 bg-slate-100/95 backdrop-blur-xs border-y border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                    <div
+                      className={`sticky top-0 z-10 px-5 py-2 backdrop-blur-xs border-y text-[11px] font-semibold ${
+                        mythosDark
+                          ? 'bg-[#0B0D12]/95 border-[#232938] text-[#F4B400]'
+                          : 'bg-slate-100/95 border-slate-200 text-slate-700'
+                      }`}
+                    >
                       Saison {effectiveSeason}
                     </div>
                   )}
                   <button
                     type="button"
                     onClick={() => onSelectItem(ep)}
-                    className="w-full px-5 py-3.5 flex items-center gap-3 hover:bg-slate-50 transition-colors text-left"
+                    className={`w-full px-5 py-3.5 flex items-center gap-3 transition-colors text-left ${
+                      mythosDark ? 'hover:bg-[#1B202C]' : 'hover:bg-slate-50'
+                    }`}
                   >
                 <div
                   className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 text-xs font-bold tabular-nums ${
                     ep.isLockedAdult
-                      ? 'bg-rose-50 text-rose-600 border border-rose-200'
+                      ? mythosDark
+                        ? 'bg-[#E63946]/15 text-[#E63946] border border-[#E63946]/30'
+                        : 'bg-rose-50 text-rose-600 border border-rose-200'
                       : completed
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        ? mythosDark
+                          ? 'bg-[#F4B400]/15 text-[#F4B400] border border-[#F4B400]/30'
+                          : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                         : inProgress
-                          ? 'bg-blue-50 text-blue-700 border border-blue-200'
-                          : 'bg-slate-100 text-slate-600'
+                          ? mythosDark
+                            ? 'bg-[#E63946]/15 text-[#E63946] border border-[#E63946]/30'
+                            : 'bg-blue-50 text-blue-700 border border-blue-200'
+                          : mythosDark
+                            ? 'bg-[#0B0D12] text-[#A0A8B8] border border-[#232938]'
+                            : 'bg-slate-100 text-slate-600'
                   }`}
                 >
                   {ep.isLockedAdult ? (
@@ -357,55 +448,87 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number }>({
 
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-sm font-medium text-slate-900 truncate">
+                    <span
+                      className={`text-sm font-medium truncate ${
+                        mythosDark ? 'text-[#F3F4F6]' : 'text-slate-900'
+                      }`}
+                    >
                       {ep.originalName}
                     </span>
                     {isNew && (
-                      <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-blue-100 text-blue-700 rounded">
+                      <span
+                        className={`text-[11px] font-semibold ${
+                          mythosDark ? 'text-[#F4B400]' : 'text-blue-700'
+                        }`}
+                      >
                         Nouveau
                       </span>
                     )}
                     {ep.isLockedAdult && (
-                      <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-rose-100 text-rose-700 rounded">
+                      <span
+                        className={`text-[11px] font-semibold ${
+                          mythosDark ? 'text-[#E63946]' : 'text-rose-700'
+                        }`}
+                      >
                         Verrouillé
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2 text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                    {parsed.episodeLabel && <span className="font-medium text-slate-600">{parsed.episodeLabel}</span>}
-                    <span>{formatBytes(ep.size)}</span>
+                  <div
+                    className={`flex items-center gap-2 text-[11px] mt-0.5 tabular-nums ${
+                      mythosDark ? 'text-[#A0A8B8]' : 'text-slate-500'
+                    }`}
+                  >
+                    {parsed.episodeLabel && (
+                      <span
+                        className={`font-medium ${
+                          mythosDark ? 'text-[#F3F4F6]/80' : 'text-slate-600'
+                        }`}
+                      >
+                        {parsed.episodeLabel}
+                      </span>
+                    )}
+                    <span>{formatFileSizeOrSource(ep.size, ep.sourceType)}</span>
                     {!ep.isLockedAdult && inProgress && typeof prog?.currentTime === 'number' && (
-                      <span className="text-blue-600 font-medium">
+                      <span className={mythosDark ? 'text-[#E63946] font-medium' : 'text-blue-600 font-medium'}>
                         · Repris à {formatDuration(prog.currentTime)}
                       </span>
                     )}
                     {!ep.isLockedAdult && inProgress && typeof prog?.page === 'number' && prog.page > 1 && (
-                      <span className="text-blue-600 font-medium">
+                      <span className={mythosDark ? 'text-[#E63946] font-medium' : 'text-blue-600 font-medium'}>
                         · Page {prog.page}
                         {prog.totalPages ? `/${prog.totalPages}` : ''}
                       </span>
                     )}
                     {!ep.isLockedAdult && completed && (
-                      <span className="text-emerald-600 font-medium">· Terminé</span>
+                      <span className={mythosDark ? 'text-[#F4B400] font-medium' : 'text-emerald-600 font-medium'}>
+                        · Terminé
+                      </span>
                     )}
                   </div>
                   {!ep.isLockedAdult && inProgress && pct > 0 && (
-                    <div className="mt-1.5 h-1 w-full bg-slate-100 rounded-full overflow-hidden">
+                    <div
+                      className={`mt-1.5 h-1 w-full rounded-full overflow-hidden ${
+                        mythosDark ? 'bg-[#232938]' : 'bg-slate-100'
+                      }`}
+                    >
                       <div
-                        className="h-full bg-blue-600 rounded-full"
+                        className={`h-full rounded-full ${
+                          mythosDark ? 'bg-[#E63946]' : 'bg-blue-600'
+                        }`}
                         style={{ width: `${pct}%` }}
                       />
                     </div>
                   )}
                 </div>
 
-                <div className="shrink-0 text-slate-400">
+                <div className={mythosDark ? 'shrink-0 text-[#A0A8B8]' : 'shrink-0 text-slate-400'}>
                   {ep.isLockedAdult ? (
-                    <Lock className="w-4 h-4 text-rose-500" />
-                  ) : ep.previewKind === 'video' ? (
-                    <Play className="w-4 h-4 text-blue-600" />
+                    <Lock className={`w-4 h-4 ${mythosDark ? 'text-[#E63946]' : 'text-rose-500'}`} />
+                  ) : ep.previewKind === 'video' || ep.previewKind === 'embed' ? (
+                    <Play className={`w-4 h-4 ${mythosDark ? 'text-[#E63946]' : 'text-blue-600'}`} />
                   ) : (
-                    <Film className="w-4 h-4 text-slate-400" />
+                    <Film className="w-4 h-4 opacity-60" />
                   )}
                 </div>
                 </button>

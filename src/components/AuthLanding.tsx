@@ -87,17 +87,17 @@ export const AuthLanding: React.FC<AuthLandingProps> = ({
             {/* Left Content Column */}
             <div className="lg:col-span-6 flex flex-col justify-center">
               <p className="text-xs font-medium text-blue-700 mb-3">
-                Cloud personnel privé · Contrôle d’accès par code PIN
+                Plateforme privée d’animes &amp; webtoons · Accès éditeur réservé
               </p>
 
               <h1 className="text-3xl sm:text-4xl lg:text-[2.75rem] font-bold tracking-tight text-slate-900 leading-[1.12] [text-wrap:balance]">
-                Votre cloud personnel, inaccessible sans votre autorisation.
+                Regardez vos animes et webtoons en toute simplicité.
               </h1>
 
               <p className="mt-5 text-base text-slate-600 leading-relaxed max-w-xl">
-                Déposez vos photos, vidéos et documents dans votre espace privé.
-                Personne ne peut y accéder, sauf si vous créez un lien unique et
-                communiquez le code PIN ou le mot de passe de déverrouillage.
+                Aucun compte n’est requis pour les spectateurs : collez le lien
+                partagé et votre code d’accès ci-dessous. La création de compte
+                et la publication sont réservées aux éditeurs autorisés.
               </p>
 
               <div className="mt-8 flex flex-wrap items-center gap-4">
@@ -110,8 +110,8 @@ export const AuthLanding: React.FC<AuthLandingProps> = ({
                   <ShieldCheck className="w-4 h-4" />
                   <span>
                     {signingIn
-                      ? 'Ouverture de votre espace...'
-                      : 'Ouvrir mon cloud personnel'}
+                      ? 'Vérification...'
+                      : 'Connexion éditeur autorisé'}
                   </span>
                 </button>
               </div>

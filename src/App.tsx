@@ -15,7 +15,18 @@ import {
   signInWithGoogle,
   signOutVault,
 } from './firebase';
+import { ALLOWED_EDITOR_EMAILS } from './utils/externalLinks';
 import type { VaultProfile } from './types';
+
+const ALLOWED_EMAIL_SET = new Set<string>(ALLOWED_EDITOR_EMAILS);
+
+function isAllowedEditorUser(u: User): boolean {
+  return Boolean(
+    u.email &&
+      u.emailVerified &&
+      ALLOWED_EMAIL_SET.has(u.email.toLowerCase()),
+  );
+}
 
 function readShareSlugFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
@@ -65,8 +76,18 @@ function VaultApp() {
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
-      setUser(nextUser);
       if (nextUser) {
+        if (!isAllowedEditorUser(nextUser)) {
+          await signOutVault().catch(() => {});
+          setUser(null);
+          setProfile(null);
+          setAuthError(
+            'Accès réservé : seuls les comptes éditeurs autorisés peuvent gérer Voûte. Pour regarder ou lire les contenus, utilisez le lien partagé ci-dessous.',
+          );
+          setAuthReady(true);
+          return;
+        }
+        setUser(nextUser);
         try {
           const loadedProfile = await loadOrCreateVaultProfile(nextUser);
           setAuthError(null);
@@ -82,6 +103,7 @@ function VaultApp() {
           }
         }
       } else {
+        setUser(null);
         setProfile(null);
       }
       setAuthReady(true);
@@ -105,6 +127,13 @@ function VaultApp() {
     setSigningIn(true);
     try {
       if (auth.currentUser && !profile) {
+        if (!isAllowedEditorUser(auth.currentUser)) {
+          await signOutVault().catch(() => {});
+          setAuthError(
+            'Accès réservé : seuls les comptes éditeurs autorisés peuvent gérer Voûte.',
+          );
+          return;
+        }
         const loadedProfile = await loadOrCreateVaultProfile(auth.currentUser);
         setProfile(loadedProfile);
       } else {
