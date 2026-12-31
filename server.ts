@@ -126,6 +126,7 @@ interface VaultStore {
   analytics?: AnalyticsStore;
   reports?: BrokenFileReport[];
   brandName?: string;
+  publicRelayUrl?: string;
 }
 
 const DEFAULT_BRAND_NAME = 'MythosPanel';
@@ -142,6 +143,25 @@ const VALID_MANUAL_CATEGORIES = new Set<FileCategory>([
 function getSiteBrandName(): string {
   const raw = typeof store.brandName === 'string' ? store.brandName.trim() : '';
   return raw || DEFAULT_BRAND_NAME;
+}
+
+function normalizePublicRelayUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return null;
+  }
+}
+
+function getPublicRelayUrl(): string {
+  return normalizePublicRelayUrl(store.publicRelayUrl) || '';
 }
 
 const ADMIN_EMAIL = 'shadowmind395@gmail.com';
@@ -280,7 +300,8 @@ function createNamedS3Storage(
 }
 
 const s3Storage = createNamedS3Storage('S3', 'S3');
-const r2Storage = createNamedS3Storage('R2', 'R2');
+const R2_ENABLED = /^(true|1|yes|on)$/i.test((process.env.ENABLE_R2 || 'false').trim());
+const r2Storage = R2_ENABLED ? createNamedS3Storage('R2', 'R2') : null;
 
 function getStorageModeLabel(): 'dual' | 'r2' | 's3' | 'local' {
   if (s3Storage && r2Storage) return 'dual';
@@ -2135,8 +2156,17 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
-  // Health check
+  // Health check (CORS-enabled so external failover relay pages can probe server availability)
+  app.options('/api/health', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.status(204).end();
+  });
+
   app.get('/api/health', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
     res.json({ ok: true, storage: getStorageModeLabel() });
   });
 
@@ -2153,6 +2183,7 @@ async function startServer() {
       antiCapture: isAntiCaptureEnabled(uid),
       adultSettings: getOwnerAdultMeta(uid),
       brandName: getSiteBrandName(),
+      publicRelayUrl: getPublicRelayUrl(),
       isAdmin: isAdminRequest(req),
     });
   });
@@ -2166,6 +2197,7 @@ async function startServer() {
     const hasAdultSecret = typeof req.body?.adultSecret === 'string' && req.body.adultSecret.trim().length > 0;
     const removeAdultPassword = req.body?.removeAdultPassword === true;
     const hasBrandName = typeof req.body?.brandName === 'string';
+    const hasPublicRelayUrl = typeof req.body?.publicRelayUrl === 'string';
 
     if (
       !hasAllowDownloads &&
@@ -2174,13 +2206,16 @@ async function startServer() {
       !hasAdultLockType &&
       !hasAdultSecret &&
       !removeAdultPassword &&
-      !hasBrandName
+      !hasBrandName &&
+      !hasPublicRelayUrl
     ) {
       res.status(400).json({ error: 'Aucun paramètre fourni.' });
       return;
     }
-    if (hasBrandName && !isAdminRequest(req)) {
-      res.status(403).json({ error: 'Seul le compte administrateur peut modifier le nom du site.' });
+    if ((hasBrandName || hasPublicRelayUrl) && !isAdminRequest(req)) {
+      res.status(403).json({
+        error: 'Seul le compte administrateur peut modifier l’identité ou le relais public.',
+      });
       return;
     }
     if (hasAllowDownloads && typeof req.body.allowDownloads !== 'boolean') {
@@ -2255,6 +2290,7 @@ async function startServer() {
     }
 
     const prevBrandName = store.brandName;
+    const prevPublicRelayUrl = store.publicRelayUrl;
     if (hasBrandName && isAdminRequest(req)) {
       const cleaned = (req.body.brandName as string).replace(/[\x00-\x1f\x7f<>]/g, '').trim().slice(0, 50);
       if (cleaned.length < 2) {
@@ -2263,12 +2299,23 @@ async function startServer() {
       }
       store.brandName = cleaned;
     }
+    if (hasPublicRelayUrl && isAdminRequest(req)) {
+      const normalizedRelay = normalizePublicRelayUrl(req.body.publicRelayUrl);
+      if (normalizedRelay === null) {
+        res.status(400).json({
+          error: 'URL de relais invalide (elle doit commencer par https:// ou http://).',
+        });
+        return;
+      }
+      store.publicRelayUrl = normalizedRelay || undefined;
+    }
 
     store.ownerSettings[uid] = nextSettings;
     try {
       await persistStore();
     } catch {
       store.brandName = prevBrandName;
+      store.publicRelayUrl = prevPublicRelayUrl;
       if (prevSettings) {
         store.ownerSettings[uid] = prevSettings;
       } else {
@@ -2285,6 +2332,7 @@ async function startServer() {
       antiCapture: nextSettings.antiCapture !== false,
       adultSettings: getOwnerAdultMeta(uid),
       brandName: getSiteBrandName(),
+      publicRelayUrl: getPublicRelayUrl(),
       isAdmin: isAdminRequest(req),
     });
   });
@@ -2328,6 +2376,7 @@ async function startServer() {
       adultSettings: getOwnerAdultMeta(uid),
       seriesMeta: getOwnerSeriesMeta(uid),
       brandName: getSiteBrandName(),
+      publicRelayUrl: getPublicRelayUrl(),
       isAdmin: isAdminRequest(req),
       storage: computeSharedStorageSummary(),
     });

@@ -1,0 +1,8 @@
+node_modules
+dist
+vault_data
+.git
+.env
+.env.*
+!.env.example
+relay

@@ -20,9 +20,48 @@ export function formatDate(iso: string | null | undefined): string {
   }).format(date);
 }
 
+const RELAY_STORAGE_KEY = 'voute_public_relay_url';
+
+function normalizeRelayBase(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return '';
+  }
+}
+
+export function setConfiguredRelayUrl(url: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const normalized = normalizeRelayBase(url);
+    if (normalized) {
+      window.localStorage.setItem(RELAY_STORAGE_KEY, normalized);
+    } else {
+      window.localStorage.removeItem(RELAY_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota / private mode issues
+  }
+}
+
+export function getConfiguredRelayUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return normalizeRelayBase(window.localStorage.getItem(RELAY_STORAGE_KEY) || '');
+  } catch {
+    return '';
+  }
+}
+
 export function getShareUrl(slug: string): string {
   if (typeof window === 'undefined') return `/s/${slug}`;
-  return `${window.location.origin}/s/${slug}`;
+  const relayBase = getConfiguredRelayUrl();
+  const base = relayBase || window.location.origin;
+  return `${base}/s/${slug}`;
 }
 
 export function extractShareSlug(rawInput: string): string | null {

@@ -44,6 +44,7 @@ import {
   isNewFile,
   matchesSearch,
   naturalCompare,
+  setConfiguredRelayUrl,
 } from '../utils/format';
 import {
   getFavoriteSeriesKeys,
@@ -196,6 +197,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   const [profileSavedMsg, setProfileSavedMsg] = useState<string | null>(null);
   const [isAdminAccount, setIsAdminAccount] = useState(false);
   const [brandNameInput, setBrandNameInput] = useState('MythosPanel');
+  const [publicRelayUrlInput, setPublicRelayUrlInput] = useState('');
 
   // 18+ secondary lock settings
   const [adultSettings, setAdultSettings] = useState<AdultSettingsSummary>({
@@ -257,6 +259,10 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       }
       if (typeof filesData.brandName === 'string' && filesData.brandName.trim()) {
         setBrandNameInput(filesData.brandName.trim());
+      }
+      if (typeof filesData.publicRelayUrl === 'string') {
+        setPublicRelayUrlInput(filesData.publicRelayUrl);
+        setConfiguredRelayUrl(filesData.publicRelayUrl);
       }
       if (filesData.adultSettings) {
         const meta = filesData.adultSettings as AdultSettingsSummary;
@@ -963,6 +969,9 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             ...(isAdminAccount && brandNameInput.trim().length >= 2
               ? { brandName: brandNameInput.trim() }
               : {}),
+            ...(isAdminAccount
+              ? { publicRelayUrl: publicRelayUrlInput.trim() }
+              : {}),
           }),
         }),
         updateVaultProfile(user.uid, {
@@ -973,16 +982,22 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
           antiCapture: antiCaptureInput,
         }),
       ]);
-      if (!res.ok) throw new Error('Erreur serveur');
       const settingsJson = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(settingsJson.error || 'Erreur serveur');
       if (typeof settingsJson.brandName === 'string' && settingsJson.brandName.trim()) {
         setBrandNameInput(settingsJson.brandName.trim());
+      }
+      if (typeof settingsJson.publicRelayUrl === 'string') {
+        setPublicRelayUrlInput(settingsJson.publicRelayUrl);
+        setConfiguredRelayUrl(settingsJson.publicRelayUrl);
       }
       onProfileUpdated(updated);
       setProfileSavedMsg('Paramètres enregistrés.');
       setTimeout(() => setProfileSavedMsg(null), 3000);
-    } catch {
-      setErrorMsg('Impossible d’enregistrer les paramètres.');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Impossible d’enregistrer les paramètres.',
+      );
     } finally {
       setSavingProfile(false);
     }
@@ -2943,28 +2958,50 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
               </div>
 
               {isAdminAccount && (
-                <div>
-                  <label
-                    htmlFor="site-brand-name"
-                    className="block text-xs font-medium text-slate-700 mb-1.5"
-                  >
-                    Nom public du site visiteur (administrateur uniquement)
-                  </label>
-                  <input
-                    id="site-brand-name"
-                    type="text"
-                    required
-                    minLength={2}
-                    maxLength={50}
-                    value={brandNameInput}
-                    onChange={(e) => setBrandNameInput(e.target.value)}
-                    placeholder="MythosPanel"
-                    className="w-full px-3.5 py-2.5 text-sm font-medium border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                  />
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    Affiché en haut du catalogue visiteur et sur la page de déverrouillage (par défaut : MythosPanel).
-                  </p>
-                </div>
+                <>
+                  <div>
+                    <label
+                      htmlFor="site-brand-name"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      Nom public du site visiteur (administrateur uniquement)
+                    </label>
+                    <input
+                      id="site-brand-name"
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={50}
+                      value={brandNameInput}
+                      onChange={(e) => setBrandNameInput(e.target.value)}
+                      placeholder="MythosPanel"
+                      className="w-full px-3.5 py-2.5 text-sm font-medium border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Affiché en haut du catalogue visiteur et sur la page de déverrouillage (par défaut : MythosPanel).
+                    </p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="public-relay-url"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      Lien fixe de secours / Relais public (optionnel)
+                    </label>
+                    <input
+                      id="public-relay-url"
+                      type="url"
+                      value={publicRelayUrlInput}
+                      onChange={(e) => setPublicRelayUrlInput(e.target.value)}
+                      placeholder="https://mon-relais.vercel.app"
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Si renseigné, tous les boutons « Copier le lien » utiliseront ce lien fixe (qui bascule automatiquement vers ton serveur de secours si Render est inactif).
+                    </p>
+                  </div>
+                </>
               )}
 
               <div>
