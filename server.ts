@@ -150,11 +150,20 @@ function normalizePublicRelayUrl(raw: unknown): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   try {
-    const parsed = new URL(trimmed);
+    let parsed = new URL(trimmed);
+    if (
+      /(^|\.)google\.[a-z.]+$/i.test(parsed.hostname) &&
+      parsed.pathname === '/url'
+    ) {
+      const inner = parsed.searchParams.get('q') || parsed.searchParams.get('url');
+      if (inner) {
+        parsed = new URL(inner);
+      }
+    }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       return null;
     }
-    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+    return parsed.origin;
   } catch {
     return null;
   }
@@ -2313,7 +2322,7 @@ async function startServer() {
     store.ownerSettings[uid] = nextSettings;
     try {
       await persistStore();
-    } catch {
+    } catch (persistErr) {
       store.brandName = prevBrandName;
       store.publicRelayUrl = prevPublicRelayUrl;
       if (prevSettings) {
@@ -2322,7 +2331,7 @@ async function startServer() {
         delete store.ownerSettings[uid];
       }
       res.status(502).json({
-        error: 'Erreur lors de l’enregistrement des réglages sur le stockage.',
+        error: getFriendlyS3WriteError(persistErr),
       });
       return;
     }

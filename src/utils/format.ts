@@ -26,9 +26,18 @@ function normalizeRelayBase(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   try {
-    const parsed = new URL(trimmed);
+    let parsed = new URL(trimmed);
+    if (
+      /(^|\.)google\.[a-z.]+$/i.test(parsed.hostname) &&
+      parsed.pathname === '/url'
+    ) {
+      const inner = parsed.searchParams.get('q') || parsed.searchParams.get('url');
+      if (inner) {
+        parsed = new URL(inner);
+      }
+    }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
-    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+    return parsed.origin;
   } catch {
     return '';
   }
