@@ -869,20 +869,7 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
                 <span className="hidden sm:inline">Fermer 18+</span>
               </button>
             )}
-            {info.lockType === 'none' ? (
-              <button
-                type="button"
-                onClick={() => {
-                  handleLockSession();
-                  onExit();
-                }}
-                aria-label="Quitter"
-                className="inline-flex items-center gap-1.5 px-3 min-h-[38px] text-xs font-semibold text-[var(--mp-text)] bg-[var(--mp-surface)] hover:bg-[var(--mp-surface-hover)] border border-[var(--mp-border)] rounded-lg transition-colors whitespace-nowrap shrink-0"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Quitter</span>
-              </button>
-            ) : (
+            {info.lockType !== 'none' && (
               <button
                 type="button"
                 onClick={handleLockSession}
@@ -1619,18 +1606,70 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
           </div>
         )}
 
-        <footer className="mt-12 pt-6 border-t border-[var(--mp-border)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--mp-muted)]">
-          <span>{brandName}</span>
-          <button
-            type="button"
-            onClick={onExit}
-            className="inline-flex items-center gap-1.5 hover:text-[var(--mp-text)] transition-colors"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Quitter</span>
-          </button>
-        </footer>
       </main>
+
+      <footer className="mt-auto border-t border-[var(--mp-border)] bg-[var(--mp-surface)]/45">
+        <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs text-[var(--mp-muted)]">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            <span className="font-semibold text-[var(--mp-text)]">{brandName}</span>
+            <span aria-hidden="true">·</span>
+            <span className="tabular-nums">
+              {allSeriesGroups.length} série{allSeriesGroups.length > 1 ? 's' : ''} · {files.length} titre{files.length > 1 ? 's' : ''}
+            </span>
+          </div>
+
+          <nav
+            aria-label="Accès rapide aux catégories"
+            className="flex flex-wrap items-center gap-x-4 gap-y-1.5"
+          >
+            {(
+              [
+                { id: 'all', label: 'Tout' },
+                { id: 'video', label: 'Animes' },
+                { id: 'webtoon', label: 'Webtoons' },
+                { id: 'manga', label: 'Mangas' },
+              ] as const
+            ).map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => {
+                  setCategoryFilter(cat.id);
+                  setOnlyFavorites(false);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                className={`transition-colors ${
+                  categoryFilter === cat.id && !onlyFavorites
+                    ? 'text-[var(--mp-text)] font-semibold'
+                    : 'hover:text-[var(--mp-text)]'
+                }`}
+              >
+                {cat.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => {
+                setCategoryFilter('all');
+                setOnlyFavorites(true);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className={`transition-colors ${
+                onlyFavorites ? 'text-[var(--mp-gold)] font-semibold' : 'hover:text-[var(--mp-text)]'
+              }`}
+            >
+              Favoris
+            </button>
+            <button
+              type="button"
+              onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+              className="hover:text-[var(--mp-text)] transition-colors"
+            >
+              Haut de page
+            </button>
+          </nav>
+        </div>
+      </footer>
 
       {activeSeries && (
         <SeriesModal
