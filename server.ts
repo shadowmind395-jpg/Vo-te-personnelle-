@@ -1354,6 +1354,9 @@ function getPreviewKind(originalName: string, mimeType: string): PreviewKind {
 function getFilePreviewKind(file: StoredFileRecord): PreviewKind {
   if (file.previewKindOverride) return file.previewKindOverride;
   if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
+    if (extractGoogleDriveFolderId(file.externalEmbedUrl || file.externalUrl || '')) {
+      return 'embed';
+    }
     const guessed = getPreviewKind(file.originalName, file.mimeType);
     if (guessed === 'image' || guessed === 'video' || guessed === 'audio' || guessed === 'embed') {
       return guessed;
@@ -1407,6 +1410,209 @@ interface ParsedExternalMedia {
   defaultTitle: string;
 }
 
+function extractGoogleDriveFolderId(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'drive.google.com') return null;
+
+  const folderMatch = parsed.pathname.match(/\/folders\/([A-Za-z0-9_-]{10,})/);
+  if (folderMatch?.[1]) return folderMatch[1];
+
+  if (parsed.pathname.includes('/folderview') || parsed.pathname.includes('/embeddedfolderview')) {
+    const idParam = parsed.searchParams.get('id');
+    if (idParam && /^[A-Za-z0-9_-]{10,}$/.test(idParam)) {
+      return idParam;
+    }
+  }
+  return null;
+}
+
+function decodeBasicHtmlEntities(value: string): string {
+  return value
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : '';
+    });
+}
+
+function normalizeExternalFields(file: StoredFileRecord): {
+  sourceType: FileSourceType;
+  externalUrl?: string;
+  externalEmbedUrl?: string;
+  externalDownloadUrl?: string;
+} {
+  const baseSourceType: FileSourceType = file.sourceType || 'upload';
+  if (baseSourceType !== 'gdrive' && baseSourceType !== 'external') {
+    return { sourceType: baseSourceType };
+  }
+  const folderId =
+    extractGoogleDriveFolderId(file.externalEmbedUrl || '') ||
+    extractGoogleDriveFolderId(file.externalUrl || '');
+  if (folderId) {
+    return {
+      sourceType: 'gdrive',
+      ...(file.externalUrl ? { externalUrl: file.externalUrl } : {}),
+      externalEmbedUrl: `https://drive.google.com/embeddedfolderview?id=${folderId}#list`,
+      ...(file.externalDownloadUrl ? { externalDownloadUrl: file.externalDownloadUrl } : {}),
+    };
+  }
+  return {
+    sourceType: baseSourceType,
+    ...(file.externalUrl ? { externalUrl: file.externalUrl } : {}),
+    ...(file.externalEmbedUrl ? { externalEmbedUrl: file.externalEmbedUrl } : {}),
+    ...(file.externalDownloadUrl ? { externalDownloadUrl: file.externalDownloadUrl } : {}),
+  };
+}
+
+function extractSeasonNumberFromTitle(title: string): number | null {
+  const match = title.match(/\b(?:saison|season|s)\s*0*(\d{1,2})\b/i);
+  if (match?.[1]) {
+    const s = parseInt(match[1], 10);
+    return Number.isFinite(s) && s > 0 && s < 50 ? s : null;
+  }
+  return null;
+}
+
+async function fetchGoogleDriveFolderContents(folderId: string): Promise<{
+  folderTitle: string | null;
+  entries: Array<{ id: string; title: string; url: string }>;
+}> {
+  const seenFiles = new Set<string>();
+  const visitedFolders = new Set<string>();
+  const entries: Array<{ id: string; title: string; url: string }> = [];
+  let mainFolderTitle: string | null = null;
+
+  async function crawl(currFolderId: string, currentSeasonHint: number | null, depth: number) {
+    if (depth > 3 || visitedFolders.has(currFolderId) || entries.length >= 200) return;
+    visitedFolders.add(currFolderId);
+
+    const embedUrl = `https://drive.google.com/embeddedfolderview?id=${currFolderId}#list`;
+    let driveRes: globalThis.Response;
+    try {
+      driveRes = await fetch(embedUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; VouteVault/1.0)',
+          Accept: 'text/html,application/xhtml+xml',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+    } catch {
+      return;
+    }
+
+    if (
+      driveRes.status === 401 ||
+      driveRes.status === 403 ||
+      driveRes.url.toLowerCase().includes('accounts.google.com')
+    ) {
+      if (depth === 0) {
+        throw new Error(
+          'Ce dossier Google Drive est privé. Réglez le partage sur « Tous les utilisateurs disposant du lien : Lecteur ».',
+        );
+      }
+      return;
+    }
+    if (!driveRes.ok) return;
+
+    const html = await driveRes.text();
+    if (
+      html.includes('ServiceLogin') ||
+      (html.includes('accounts.google.com') && !html.includes('flip-entry'))
+    ) {
+      if (depth === 0) {
+        throw new Error(
+          'Ce dossier Google Drive est privé. Réglez le partage sur « Tous les utilisateurs disposant du lien : Lecteur ».',
+        );
+      }
+      return;
+    }
+
+    const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
+    const rawFolderTitle = titleMatch?.[1]
+      ? decodeBasicHtmlEntities(titleMatch[1]).replace(/\s+/g, ' ').trim()
+      : '';
+    const folderTitle =
+      rawFolderTitle && !/^(google drive|error|erreur)$/i.test(rawFolderTitle)
+        ? rawFolderTitle
+        : null;
+
+    if (depth === 0 && folderTitle) {
+      mainFolderTitle = folderTitle;
+    }
+
+    const seasonFromFolder = folderTitle ? extractSeasonNumberFromTitle(folderTitle) : null;
+    const effectiveSeason = seasonFromFolder !== null ? seasonFromFolder : currentSeasonHint;
+
+    // Extract files
+    const fileRegex =
+      /<a[^>]+href="(https:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]{10,})[^"]*)"[^>]*>[\s\S]*?<div class="flip-entry-title">([\s\S]*?)<\/div>/gi;
+    for (const match of html.matchAll(fileRegex)) {
+      const fileUrl = match[1];
+      const fileId = match[2];
+      const rawEntryTitle = match[3];
+      if (!fileId || seenFiles.has(fileId)) continue;
+      seenFiles.add(fileId);
+
+      let cleanedTitle = decodeBasicHtmlEntities(rawEntryTitle.replace(/<[^>]+>/g, ''))
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      if (effectiveSeason !== null && !/\bs(?:aison|eason)?\s*\d+\b/i.test(cleanedTitle)) {
+        cleanedTitle = `S${String(effectiveSeason).padStart(2, '0')} - ${cleanedTitle}`;
+      }
+
+      entries.push({
+        id: fileId,
+        title: cleanedTitle || `Google Drive - ${fileId.slice(0, 8)}`,
+        url: fileUrl,
+      });
+      if (entries.length >= 200) break;
+    }
+
+    // Extract subfolders
+    const subfolderRegex =
+      /<a[^>]+href="(https:\/\/drive\.google\.com\/(?:drive\/folders\/|folderview\?[^"]*id=)([A-Za-z0-9_-]{10,})[^"]*)"[^>]*>[\s\S]*?<div class="flip-entry-title">([\s\S]*?)<\/div>/gi;
+    for (const match of html.matchAll(subfolderRegex)) {
+      const subFolderId = match[2];
+      const subFolderTitle = decodeBasicHtmlEntities(match[3].replace(/<[^>]+>/g, ''))
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!subFolderId || visitedFolders.has(subFolderId)) continue;
+
+      const subSeason = extractSeasonNumberFromTitle(subFolderTitle) ?? effectiveSeason;
+      await crawl(subFolderId, subSeason, depth + 1);
+    }
+  }
+
+  await crawl(folderId, null, 0);
+
+  entries.sort((a, b) =>
+    a.title.localeCompare(b.title, 'fr', { numeric: true, sensitivity: 'base' }),
+  );
+
+  return { folderTitle: mainFolderTitle, entries };
+}
+
 function parseExternalMediaUrl(
   rawUrl: string,
   kindHint?: string,
@@ -1458,8 +1664,22 @@ function parseExternalMediaUrl(
     return { category: fallback, mimeType: fallback === 'video' ? 'video/mp4' : 'application/octet-stream', previewKind: 'embed' };
   };
 
-  // Google Drive file links
+  // Google Drive folders & files
   if (host === 'drive.google.com') {
+    const folderId = extractGoogleDriveFolderId(safeHref);
+    if (folderId) {
+      const resolved = categoryForHint('video');
+      return {
+        sourceType: 'gdrive',
+        externalUrl: safeHref,
+        externalEmbedUrl: `https://drive.google.com/embeddedfolderview?id=${folderId}#list`,
+        previewKind: 'embed',
+        category: resolved.category,
+        mimeType: resolved.mimeType,
+        defaultTitle: `Dossier Google Drive - ${folderId.slice(0, 8)}`,
+      };
+    }
+
     const fileMatch =
       pathname.match(/\/file\/d\/([A-Za-z0-9_-]{10,})/) ||
       pathname.match(/\/d\/([A-Za-z0-9_-]{10,})/);
@@ -2547,29 +2767,29 @@ async function startServer() {
     const ownerFiles = store.files
       .filter((f) => f.ownerUid === uid)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .map((f) => ({
-        id: f.id,
-        ownerUid: f.ownerUid,
-        originalName: f.originalName,
-        mimeType: f.mimeType,
-        size: f.size,
-        category: f.category || categorizeFile(f.originalName, f.mimeType),
-        folder: f.folder,
-        createdAt: f.createdAt,
-        isAdult: Boolean(f.isAdult),
-        sourceType: f.sourceType || 'upload',
-        ...(f.externalUrl ? { externalUrl: f.externalUrl } : {}),
-        ...(f.externalEmbedUrl ? { externalEmbedUrl: f.externalEmbedUrl } : {}),
-        ...(f.externalDownloadUrl ? { externalDownloadUrl: f.externalDownloadUrl } : {}),
-        canPreviewInline: getFileCanPreviewInline(f),
-        previewKind: getFilePreviewKind(f),
-        streamToken: signToken({
-          kind: 'owner_stream',
-          uid,
-          fileId: f.id,
-          exp: now + 60 * 60 * 1000,
-        }),
-      }));
+      .map((f) => {
+        const extFields = normalizeExternalFields(f);
+        return {
+          id: f.id,
+          ownerUid: f.ownerUid,
+          originalName: f.originalName,
+          mimeType: f.mimeType,
+          size: f.size,
+          category: f.category || categorizeFile(f.originalName, f.mimeType),
+          folder: f.folder,
+          createdAt: f.createdAt,
+          isAdult: Boolean(f.isAdult),
+          ...extFields,
+          canPreviewInline: getFileCanPreviewInline(f),
+          previewKind: getFilePreviewKind(f),
+          streamToken: signToken({
+            kind: 'owner_stream',
+            uid,
+            fileId: f.id,
+            exp: now + 60 * 60 * 1000,
+          }),
+        };
+      });
 
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.json({
@@ -2992,15 +3212,92 @@ async function startServer() {
 
     const folder = sanitizeFolderName(req.body?.folder);
     const isAdultFlag = req.body?.isAdult === true;
-    const nowIso = new Date().toISOString();
     const nowMs = Date.now();
     const created: StoredFileRecord[] = [];
     const errors: string[] = [];
 
     for (const rawItem of rawItems) {
+      if (created.length >= 250) {
+        errors.push('Limite de 250 fichiers ajoutés par opération atteinte.');
+        break;
+      }
+
       const rawUrl = typeof rawItem?.url === 'string' ? rawItem.url : '';
       const rawTitle = typeof rawItem?.title === 'string' ? rawItem.title.trim() : '';
       const rawKind = typeof rawItem?.kind === 'string' ? rawItem.kind.trim() : 'auto';
+
+      const driveFolderId = extractGoogleDriveFolderId(rawUrl);
+      if (driveFolderId) {
+        try {
+          const { folderTitle, entries } = await fetchGoogleDriveFolderContents(driveFolderId);
+          if (entries.length > 0) {
+            const targetSeriesFolder =
+              folder === 'Général'
+                ? sanitizeFolderName(rawTitle || folderTitle || 'Général')
+                : folder;
+            for (const entry of entries) {
+              if (created.length >= 250) break;
+              const parsedEntry = parseExternalMediaUrl(entry.url, rawKind, entry.title);
+              if (!parsedEntry) continue;
+              created.push({
+                id: crypto.randomUUID(),
+                ownerUid: uid,
+                originalName: sanitizeFileName(entry.title || parsedEntry.defaultTitle),
+                mimeType: parsedEntry.mimeType,
+                size: 0,
+                category: parsedEntry.category,
+                folder: targetSeriesFolder,
+                blobName: '',
+                createdAt: new Date(nowMs + created.length).toISOString(),
+                isAdult: isAdultFlag,
+                sourceType: parsedEntry.sourceType,
+                externalUrl: parsedEntry.externalUrl,
+                externalEmbedUrl: parsedEntry.externalEmbedUrl,
+                ...(parsedEntry.externalDownloadUrl
+                  ? { externalDownloadUrl: parsedEntry.externalDownloadUrl }
+                  : {}),
+                previewKindOverride: parsedEntry.previewKind,
+              });
+            }
+            continue;
+          }
+
+          const fallbackFolderParsed = parseExternalMediaUrl(
+            rawUrl,
+            rawKind,
+            rawTitle || folderTitle || undefined,
+          );
+          if (fallbackFolderParsed) {
+            created.push({
+              id: crypto.randomUUID(),
+              ownerUid: uid,
+              originalName: sanitizeFileName(
+                rawTitle || folderTitle || fallbackFolderParsed.defaultTitle,
+              ),
+              mimeType: fallbackFolderParsed.mimeType,
+              size: 0,
+              category: fallbackFolderParsed.category,
+              folder,
+              blobName: '',
+              createdAt: new Date(nowMs + created.length).toISOString(),
+              isAdult: isAdultFlag,
+              sourceType: fallbackFolderParsed.sourceType,
+              externalUrl: fallbackFolderParsed.externalUrl,
+              externalEmbedUrl: fallbackFolderParsed.externalEmbedUrl,
+              previewKindOverride: fallbackFolderParsed.previewKind,
+            });
+            continue;
+          }
+        } catch (err) {
+          errors.push(
+            err instanceof Error
+              ? err.message
+              : 'Impossible d’accéder à ce dossier Google Drive.',
+          );
+          continue;
+        }
+      }
+
       const parsed = parseExternalMediaUrl(rawUrl, rawKind, rawTitle);
       if (!parsed) {
         errors.push(rawUrl ? `Lien invalide : ${rawUrl.slice(0, 60)}` : 'Lien manquant');
@@ -3017,7 +3314,7 @@ async function startServer() {
         category: parsed.category,
         folder,
         blobName: '',
-        createdAt: nowIso,
+        createdAt: new Date(nowMs + created.length).toISOString(),
         isAdult: isAdultFlag,
         sourceType: parsed.sourceType,
         externalUrl: parsed.externalUrl,
@@ -3060,10 +3357,7 @@ async function startServer() {
         folder: f.folder,
         createdAt: f.createdAt,
         isAdult: Boolean(f.isAdult),
-        sourceType: f.sourceType || 'external',
-        externalUrl: f.externalUrl,
-        externalEmbedUrl: f.externalEmbedUrl,
-        externalDownloadUrl: f.externalDownloadUrl,
+        ...normalizeExternalFields(f),
         canPreviewInline: getFileCanPreviewInline(f),
         previewKind: getFilePreviewKind(f),
         streamToken: signToken({
@@ -3285,10 +3579,7 @@ async function startServer() {
         folder: file.folder,
         createdAt: file.createdAt,
         isAdult: Boolean(file.isAdult),
-        sourceType: file.sourceType || 'upload',
-        ...(file.externalUrl ? { externalUrl: file.externalUrl } : {}),
-        ...(file.externalEmbedUrl ? { externalEmbedUrl: file.externalEmbedUrl } : {}),
-        ...(file.externalDownloadUrl ? { externalDownloadUrl: file.externalDownloadUrl } : {}),
+        ...normalizeExternalFields(file),
         canPreviewInline: getFileCanPreviewInline(file),
         previewKind: getFilePreviewKind(file),
       },
@@ -3392,7 +3683,8 @@ async function startServer() {
     }
 
     if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
-      const target = file.externalEmbedUrl || file.externalUrl;
+      const extFields = normalizeExternalFields(file);
+      const target = extFields.externalEmbedUrl || extFields.externalUrl;
       if (target) {
         res.redirect(302, target);
         return;
@@ -3927,10 +4219,7 @@ async function startServer() {
           previewKind: getFilePreviewKind(f),
           isAdult: isAdultFile,
           isLockedAdult: false,
-          sourceType: f.sourceType || 'upload',
-          ...(f.externalUrl ? { externalUrl: f.externalUrl } : {}),
-          ...(f.externalEmbedUrl ? { externalEmbedUrl: f.externalEmbedUrl } : {}),
-          ...(f.externalDownloadUrl ? { externalDownloadUrl: f.externalDownloadUrl } : {}),
+          ...normalizeExternalFields(f),
           mediaToken: signToken({
             kind: 'share_media',
             slug: share.slug,
@@ -4121,7 +4410,8 @@ async function startServer() {
     }
 
     if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
-      const target = file.externalEmbedUrl || file.externalUrl;
+      const extFields = normalizeExternalFields(file);
+      const target = extFields.externalEmbedUrl || extFields.externalUrl;
       if (target) {
         res.redirect(302, target);
         return;

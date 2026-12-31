@@ -1513,7 +1513,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
 
       {/* Top Bar Contract: 3 zones separated by gap-8 */}
       <header className="border-b border-slate-200 bg-white sticky top-0 z-30">
-        <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 sm:py-4 flex items-center justify-between gap-4 sm:gap-8">
           <button
             type="button"
             onClick={() => setActiveTab('files')}
@@ -1522,7 +1522,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             Voûte
           </button>
 
-          <nav className="flex items-center gap-6 text-sm font-medium overflow-x-auto">
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium overflow-x-auto">
             {(
               [
                 ['files', 'Mes fichiers'],
@@ -1554,16 +1554,41 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
               type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={uploading}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <UploadCloud className="w-4 h-4" />
               <span>{uploading ? 'Envoi...' : 'Importer'}</span>
             </button>
           </div>
         </div>
+
+        <nav className="md:hidden border-t border-slate-100 px-4 py-2 flex items-center gap-4 text-xs font-medium overflow-x-auto">
+          {(
+            [
+              ['files', 'Mes fichiers'],
+              ['media', 'Médias'],
+              ['shares', 'Liens partagés'],
+              ['stats', 'Stats'],
+              ['account', 'Mon compte'],
+            ] as const
+          ).map(([tab, label]) => (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => setActiveTab(tab)}
+              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors ${
+                activeTab === tab
+                  ? 'border-blue-600 text-slate-900 font-semibold'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
       </header>
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-6 py-8">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
         {/* Workspace Overview Header */}
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-6">
           <div>
@@ -1594,21 +1619,45 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             </div>
           </div>
 
-          {activeTab !== 'shares' && (
-            <button
-              type="button"
-              onClick={() =>
-                setShareModalState({
-                  open: true,
-                  editingShare: null,
-                })
-              }
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap self-start md:self-auto"
-            >
-              <Share2 className="w-4 h-4 text-blue-600" />
-              <span>Créer un lien d’accès (PIN)</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
+            {(() => {
+              const openShare = shares.find(
+                (s) =>
+                  s.isActive &&
+                  s.lockType === 'none' &&
+                  (!s.expiresAt || Date.now() <= Date.parse(s.expiresAt)),
+              );
+              const catalogSlug =
+                openShare?.slug || (publicOpenAccessInput ? `direct-${user.uid}` : null);
+              if (!catalogSlug) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => onOpenSharePreview(catalogSlug)}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors whitespace-nowrap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Voir le catalogue</span>
+                </button>
+              );
+            })()}
+
+            {activeTab !== 'shares' && (
+              <button
+                type="button"
+                onClick={() =>
+                  setShareModalState({
+                    open: true,
+                    editingShare: null,
+                  })
+                }
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap"
+              >
+                <Share2 className="w-4 h-4 text-blue-600" />
+                <span>Créer un lien d’accès</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {errorMsg && (

@@ -136,23 +136,24 @@ export const ExternalLinkModal: React.FC<ExternalLinkModalProps> = ({
 
         <div className="p-5 overflow-y-auto space-y-4">
           <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-[11px] text-blue-900 leading-relaxed">
-            <strong>Astuce Google Drive :</strong> réglez le fichier sur{' '}
+            <strong>Astuce Google Drive :</strong> réglez le fichier ou le dossier sur{' '}
             <em>« Tous les utilisateurs disposant du lien : Lecteur »</em> puis collez le lien ci-dessous.
-            Vous pouvez aussi coller plusieurs lignes d’un coup au format{' '}
+            Si vous collez un <strong>dossier Google Drive</strong>, tous ses épisodes sont importés
+            automatiquement dans la série ! Format multi-lignes :{' '}
             <code className="px-1 py-0.5 bg-white/80 rounded">Titre | Lien</code>.
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Titre (ou préfixe si plusieurs liens)
+                Titre (ou nom de série si dossier Drive)
               </label>
               <input
                 type="text"
                 maxLength={140}
                 value={singleTitle}
                 onChange={(e) => setSingleTitle(e.target.value)}
-                placeholder="Ex : Solo Leveling S2 E01 VF.mp4"
+                placeholder="Ex : Dan Machi ou Solo Leveling S2 E01 VF"
                 className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
               />
             </div>
@@ -190,13 +191,13 @@ export const ExternalLinkModal: React.FC<ExternalLinkModalProps> = ({
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
-              Lien(s) Google Drive ou lecteur externe (1 par ligne, max 50)
+              Lien(s) Google Drive (fichier ou dossier) ou lecteur externe (1 par ligne, max 50)
             </label>
             <textarea
               rows={5}
               value={rawLinks}
               onChange={(e) => setRawLinks(e.target.value)}
-              placeholder={`Exemples :\nAnime E01 S1 VF | https://drive.google.com/file/d/.../view\nAnime E02 S1 VF | https://www.dailymotion.com/video/...`}
+              placeholder={`Exemples :\nhttps://drive.google.com/drive/folders/...\nAnime E01 S1 VF | https://drive.google.com/file/d/.../view\nAnime E02 S1 VF | https://www.dailymotion.com/video/...`}
               className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
             />
             {parsedEntries.length > 0 && (

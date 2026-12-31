@@ -25,7 +25,17 @@ export function detectExternalProviderLabel(rawUrl: string): string | null {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
     const host = parsed.hostname.toLowerCase();
-    if (host === 'drive.google.com' || host === 'docs.google.com') return 'Google Drive';
+    if (host === 'drive.google.com') {
+      if (
+        /\/folders\//i.test(parsed.pathname) ||
+        /\/folderview/i.test(parsed.pathname) ||
+        /\/embeddedfolderview/i.test(parsed.pathname)
+      ) {
+        return 'Dossier Google Drive';
+      }
+      return 'Google Drive';
+    }
+    if (host === 'docs.google.com') return 'Google Drive';
     if (host.includes('youtube.com') || host === 'youtu.be') return 'YouTube';
     if (host.includes('dailymotion.com') || host === 'dai.ly') return 'Dailymotion';
     if (host.includes('streamtape.')) return 'Streamtape';
