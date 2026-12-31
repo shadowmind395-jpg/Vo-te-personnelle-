@@ -76,3 +76,45 @@ const naturalCollator = new Intl.Collator('fr', {
 export function naturalCompare(a: string, b: string): number {
   return naturalCollator.compare(a, b);
 }
+
+export function isNewFile(iso: string | null | undefined, hours = 72): boolean {
+  if (!iso) return false;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return false;
+  const diff = Date.now() - ts;
+  return diff >= 0 && diff <= hours * 60 * 60 * 1000;
+}
+
+export function formatDuration(seconds: number | null | undefined): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
+    return '0:00';
+  }
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export function normalizeSearchText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’"`_\-–—.:;,!?()\[\]{}/\\]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+export function matchesSearch(query: string, ...fields: Array<string | undefined>): boolean {
+  const normQuery = normalizeSearchText(query);
+  if (!normQuery) return true;
+  const tokens = normQuery.split(' ').filter(Boolean);
+  const haystack = normalizeSearchText(fields.filter(Boolean).join(' '));
+  return tokens.every((tok) => haystack.includes(tok));
+}
+
+

@@ -46,6 +46,24 @@ function VaultApp() {
   }, []);
 
   useEffect(() => {
+    try {
+      if (!sessionStorage.getItem('voute_visit_pinged')) {
+        sessionStorage.setItem('voute_visit_pinged', '1');
+        void fetch('/api/track/visit', {
+          method: 'POST',
+          keepalive: true,
+        }).catch(() => {});
+      }
+    } catch {
+      // Ignore storage access errors in restricted browsers
+    }
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       if (nextUser) {

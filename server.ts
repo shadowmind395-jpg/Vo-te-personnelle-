@@ -54,6 +54,7 @@ interface StoredFileRecord {
   folder: string;
   blobName: string;
   createdAt: string;
+  isAdult?: boolean;
 }
 
 interface StoredShareRecord {
@@ -74,16 +75,52 @@ interface StoredShareRecord {
   createdAt: string;
 }
 
+type AdultVisibility = 'visible_locked' | 'hidden';
+
+interface SeriesMetaEntry {
+  coverFileId?: string;
+  synopsis?: string;
+}
+
+interface BrokenFileReport {
+  id: string;
+  ownerUid: string;
+  shareSlug: string;
+  shareTitle: string;
+  fileId: string;
+  fileName: string;
+  reason: string;
+  note?: string;
+  createdAt: string;
+  resolved: boolean;
+}
+
+interface AnalyticsStore {
+  totalVisits: number;
+  dailyVisits: Record<string, number>;
+  dailyUniqueHashes: Record<string, string[]>;
+}
+
 interface OwnerSettings {
   allowDownloads: boolean;
   antiCapture?: boolean;
+  adultLockType?: LockType;
+  adultSecretSalt?: string;
+  adultSecretHash?: string;
+  adultSecretVersion?: number;
+  adultVisibility?: AdultVisibility;
+  seriesMeta?: Record<string, SeriesMetaEntry>;
 }
 
 interface VaultStore {
   files: StoredFileRecord[];
   shares: StoredShareRecord[];
   ownerSettings: Record<string, OwnerSettings>;
+  analytics?: AnalyticsStore;
+  reports?: BrokenFileReport[];
 }
+
+const ADMIN_EMAIL = 'shadowmind395@gmail.com';
 
 const S3_STORE_KEY = 'voute/store.json';
 
@@ -412,6 +449,7 @@ async function streamToUtf8(body: unknown): Promise<string> {
 function parseStorePayload(raw: string): VaultStore {
   try {
     const parsed = JSON.parse(raw) as Partial<VaultStore>;
+    const a = parsed.analytics;
     return {
       files: Array.isArray(parsed.files) ? parsed.files : [],
       shares: Array.isArray(parsed.shares) ? parsed.shares : [],
@@ -419,21 +457,52 @@ function parseStorePayload(raw: string): VaultStore {
         parsed.ownerSettings && typeof parsed.ownerSettings === 'object'
           ? parsed.ownerSettings
           : {},
+      analytics:
+        a && typeof a === 'object'
+          ? {
+              totalVisits: typeof a.totalVisits === 'number' ? a.totalVisits : 0,
+              dailyVisits:
+                a.dailyVisits && typeof a.dailyVisits === 'object' ? a.dailyVisits : {},
+              dailyUniqueHashes:
+                a.dailyUniqueHashes && typeof a.dailyUniqueHashes === 'object'
+                  ? a.dailyUniqueHashes
+                  : {},
+            }
+          : { totalVisits: 0, dailyVisits: {}, dailyUniqueHashes: {} },
+      reports: Array.isArray(parsed.reports) ? parsed.reports : [],
     };
   } catch {
-    return { files: [], shares: [], ownerSettings: {} };
+    return {
+      files: [],
+      shares: [],
+      ownerSettings: {},
+      analytics: { totalVisits: 0, dailyVisits: {}, dailyUniqueHashes: {} },
+      reports: [],
+    };
   }
 }
 
 function loadStore(): VaultStore {
   if (!fs.existsSync(DB_PATH)) {
-    return { files: [], shares: [], ownerSettings: {} };
+    return {
+      files: [],
+      shares: [],
+      ownerSettings: {},
+      analytics: { totalVisits: 0, dailyVisits: {}, dailyUniqueHashes: {} },
+      reports: [],
+    };
   }
   try {
     const raw = fs.readFileSync(DB_PATH, 'utf-8');
     return parseStorePayload(raw);
   } catch {
-    return { files: [], shares: [], ownerSettings: {} };
+    return {
+      files: [],
+      shares: [],
+      ownerSettings: {},
+      analytics: { totalVisits: 0, dailyVisits: {}, dailyUniqueHashes: {} },
+      reports: [],
+    };
   }
 }
 
@@ -445,18 +514,57 @@ function isAntiCaptureEnabled(ownerUid: string): boolean {
   return store.ownerSettings?.[ownerUid]?.antiCapture !== false;
 }
 
+function getOwnerAdultMeta(ownerUid: string): {
+  hasAdultPassword: boolean;
+  adultLockType: LockType;
+  adultVisibility: AdultVisibility;
+} {
+  const s = store.ownerSettings?.[ownerUid];
+  const hasAdultPassword = Boolean(s?.adultSecretSalt && s?.adultSecretHash);
+  const adultLockType: LockType = s?.adultLockType === 'password' ? 'password' : 'pin';
+  const adultVisibility: AdultVisibility =
+    s?.adultVisibility === 'hidden' ? 'hidden' : 'visible_locked';
+  return { hasAdultPassword, adultLockType, adultVisibility };
+}
+
+function getOwnerAdultVersion(ownerUid: string): number {
+  return store.ownerSettings?.[ownerUid]?.adultSecretVersion ?? 0;
+}
+
+function verifyAdultSessionToken(
+  token: string,
+  share: StoredShareRecord,
+): boolean {
+  if (!token) return false;
+  const s = store.ownerSettings?.[share.ownerUid];
+  if (!s?.adultSecretSalt || !s?.adultSecretHash) return false;
+  const currentAdultVersion = s.adultSecretVersion ?? 0;
+  const payload = verifyToken(token);
+  if (!payload) return false;
+  return (
+    payload.kind === 'adult_session' &&
+    payload.slug === share.slug &&
+    payload.shareId === share.id &&
+    payload.secretVersion === share.secretVersion &&
+    payload.adultSecretVersion === currentAdultVersion
+  );
+}
+
 let store: VaultStore = loadStore();
 let writeChain: Promise<void> = Promise.resolve();
 let lastStoreETag: string | null = null;
 let lastStoreSyncAt = 0;
 let lastStoreErrorAt = 0;
+let lastStoreCapAt = 0;
 let lastLoggedSyncErrorKey = '';
 let lastLoggedSyncErrorAt = 0;
 let storeWriteVersion = 0;
 let activeSyncPromise: Promise<'updated' | 'not_modified' | 'missing' | 'error'> | null = null;
 const STORE_SYNC_TTL_MS = 30_000;
 const STORE_SYNC_ERROR_BACKOFF_MS = 120_000;
-const STORE_SYNC_ERROR_LOG_COOLDOWN_MS = 60_000;
+const STORE_SYNC_CAP_BACKOFF_MS = 5 * 60 * 1000;
+const STORE_SYNC_FORCE_CAP_COOLDOWN_MS = 30_000;
+const STORE_SYNC_ERROR_LOG_COOLDOWN_MS = 5 * 60 * 1000;
 const MAX_CACHEABLE_FILE_BYTES = 25 * 1024 * 1024; // 25 MiB per file
 const MAX_LOCAL_CACHE_BYTES = 150 * 1024 * 1024; // 150 MiB total bounded cache
 
@@ -499,6 +607,12 @@ async function syncStoreFromS3(
   }
 
   const now = Date.now();
+  if (lastStoreCapAt > 0) {
+    const capWindow = force ? STORE_SYNC_FORCE_CAP_COOLDOWN_MS : STORE_SYNC_CAP_BACKOFF_MS;
+    if (now - lastStoreCapAt < capWindow) {
+      return 'error';
+    }
+  }
   if (!force) {
     if (now - lastStoreSyncAt < STORE_SYNC_TTL_MS) {
       return 'not_modified';
@@ -549,6 +663,7 @@ async function syncStoreFromS3(
       }
       lastStoreSyncAt = Date.now();
       lastStoreErrorAt = 0;
+      lastStoreCapAt = 0;
       lastLoggedSyncErrorKey = '';
       return 'updated';
     } catch (err) {
@@ -556,6 +671,7 @@ async function syncStoreFromS3(
       if (meta.httpStatusCode === 304 || meta.name === 'NotModified') {
         lastStoreSyncAt = Date.now();
         lastStoreErrorAt = 0;
+        lastStoreCapAt = 0;
         lastLoggedSyncErrorKey = '';
         return 'not_modified';
       }
@@ -563,6 +679,7 @@ async function syncStoreFromS3(
         lastStoreETag = null;
         lastStoreSyncAt = Date.now();
         lastStoreErrorAt = 0;
+        lastStoreCapAt = 0;
         lastLoggedSyncErrorKey = '';
         return 'missing';
       }
@@ -572,6 +689,14 @@ async function syncStoreFromS3(
         lastStoreETag = null;
       }
       const safeMessage = getSafeS3ErrorMessage(err);
+      const isCapExceeded =
+        meta.httpStatusCode === 403 &&
+        /cap exceeded|bandwidth|class b|quota/i.test(safeMessage);
+      if (isCapExceeded) {
+        lastStoreCapAt = errNow;
+      } else {
+        lastStoreCapAt = 0;
+      }
       const errorKey = `${meta.name}:${meta.code}:${meta.httpStatusCode ?? ''}:${safeMessage}`;
       if (
         errorKey !== lastLoggedSyncErrorKey ||
@@ -579,17 +704,25 @@ async function syncStoreFromS3(
       ) {
         lastLoggedSyncErrorKey = errorKey;
         lastLoggedSyncErrorAt = errNow;
-        console.error(
-          'Failed to sync remote vault store from S3; using current store state.',
-          JSON.stringify({
-            ...meta,
-            message: safeMessage || undefined,
-            endpoint: s3Storage.endpointHost,
-            region: s3Storage.region,
-            bucket: s3Storage.bucket,
-            key: S3_STORE_KEY,
-          }),
-        );
+        const payload = JSON.stringify({
+          ...meta,
+          message: safeMessage || undefined,
+          endpoint: s3Storage.endpointHost,
+          region: s3Storage.region,
+          bucket: s3Storage.bucket,
+          key: S3_STORE_KEY,
+        });
+        if (isCapExceeded) {
+          console.warn(
+            'Backblaze B2 daily download/Class B cap reached; serving local store state until reset (00:00 UTC) or Caps & Alerts update.',
+            payload,
+          );
+        } else {
+          console.error(
+            'Failed to sync remote vault store from S3; using current store state.',
+            payload,
+          );
+        }
       }
       return 'error';
     } finally {
@@ -980,10 +1113,12 @@ function verifySecret(secret: string, salt: string, expectedHash: string): boole
 }
 
 interface SignedTokenPayload {
-  kind: 'share_session' | 'share_media' | 'owner_stream';
+  kind: 'share_session' | 'share_media' | 'owner_stream' | 'adult_session';
   slug?: string;
   shareId?: string;
   secretVersion?: number;
+  adultUnlocked?: boolean;
+  adultSecretVersion?: number;
   fileId?: string;
   uid?: string;
   exp: number;
@@ -1045,6 +1180,55 @@ function getClientKey(req: Request, slug: string): string {
 interface AuthenticatedRequest extends Request {
   authUid?: string;
   authName?: string;
+  authEmail?: string;
+  authEmailVerified?: boolean;
+}
+
+function isAdminRequest(req: AuthenticatedRequest): boolean {
+  return (
+    req.authEmailVerified === true &&
+    typeof req.authEmail === 'string' &&
+    req.authEmail.toLowerCase() === ADMIN_EMAIL
+  );
+}
+
+let analyticsDirty = false;
+let lastAnalyticsFlushAt = 0;
+const ANALYTICS_FLUSH_INTERVAL_MS = 60_000;
+const visitRateMap = new Map<string, number>();
+
+function ensureAnalytics(): AnalyticsStore {
+  if (!store.analytics) {
+    store.analytics = { totalVisits: 0, dailyVisits: {}, dailyUniqueHashes: {} };
+  }
+  return store.analytics;
+}
+
+function pruneAnalytics(a: AnalyticsStore): void {
+  const cutoff = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  for (const day of Object.keys(a.dailyVisits)) {
+    if (day < cutoff) delete a.dailyVisits[day];
+  }
+  for (const day of Object.keys(a.dailyUniqueHashes)) {
+    if (day < cutoff) delete a.dailyUniqueHashes[day];
+  }
+}
+
+function scheduleAnalyticsFlush(): void {
+  analyticsDirty = true;
+  const now = Date.now();
+  if (now - lastAnalyticsFlushAt >= ANALYTICS_FLUSH_INTERVAL_MS) {
+    lastAnalyticsFlushAt = now;
+    analyticsDirty = false;
+    void persistStore().catch(() => {
+      analyticsDirty = true;
+    });
+  }
+}
+
+function getOwnerSeriesMeta(ownerUid: string): Record<string, SeriesMetaEntry> {
+  const raw = store.ownerSettings?.[ownerUid]?.seriesMeta;
+  return raw && typeof raw === 'object' ? raw : {};
 }
 
 async function requireFirebaseAuth(
@@ -1065,6 +1249,8 @@ async function requireFirebaseAuth(
   try {
     const decoded = await adminAuth.verifyIdToken(idToken);
     req.authUid = decoded.uid;
+    req.authEmail = typeof decoded.email === 'string' ? decoded.email : undefined;
+    req.authEmailVerified = decoded.email_verified === true;
     req.authName =
       (typeof decoded.name === 'string' && decoded.name.trim()) ||
       (typeof decoded.email === 'string' ? decoded.email.split('@')[0] : 'Propriétaire');
@@ -1390,6 +1576,7 @@ async function startServer() {
     res.json({
       allowDownloads: isDownloadsAllowed(uid),
       antiCapture: isAntiCaptureEnabled(uid),
+      adultSettings: getOwnerAdultMeta(uid),
     });
   });
 
@@ -1397,7 +1584,19 @@ async function startServer() {
     const uid = req.authUid!;
     const hasAllowDownloads = req.body?.allowDownloads !== undefined;
     const hasAntiCapture = req.body?.antiCapture !== undefined;
-    if (!hasAllowDownloads && !hasAntiCapture) {
+    const hasAdultVisibility = req.body?.adultVisibility !== undefined;
+    const hasAdultLockType = req.body?.adultLockType !== undefined;
+    const hasAdultSecret = typeof req.body?.adultSecret === 'string' && req.body.adultSecret.trim().length > 0;
+    const removeAdultPassword = req.body?.removeAdultPassword === true;
+
+    if (
+      !hasAllowDownloads &&
+      !hasAntiCapture &&
+      !hasAdultVisibility &&
+      !hasAdultLockType &&
+      !hasAdultSecret &&
+      !removeAdultPassword
+    ) {
       res.status(400).json({ error: 'Aucun paramètre fourni.' });
       return;
     }
@@ -1409,24 +1608,70 @@ async function startServer() {
       res.status(400).json({ error: 'Paramètre antiCapture invalide.' });
       return;
     }
+    if (
+      hasAdultVisibility &&
+      req.body.adultVisibility !== 'visible_locked' &&
+      req.body.adultVisibility !== 'hidden'
+    ) {
+      res.status(400).json({ error: 'Mode de visibilité 18+ invalide.' });
+      return;
+    }
+    if (
+      hasAdultLockType &&
+      req.body.adultLockType !== 'pin' &&
+      req.body.adultLockType !== 'password'
+    ) {
+      res.status(400).json({ error: 'Type de code 18+ invalide.' });
+      return;
+    }
 
     await syncStoreFromS3(true);
-
-    const nextAllowDownloads = hasAllowDownloads
-      ? (req.body.allowDownloads as boolean)
-      : isDownloadsAllowed(uid);
-    const nextAntiCapture = hasAntiCapture
-      ? (req.body.antiCapture as boolean)
-      : isAntiCaptureEnabled(uid);
 
     const prevSettings = store.ownerSettings[uid]
       ? { ...store.ownerSettings[uid] }
       : undefined;
 
-    store.ownerSettings[uid] = {
-      allowDownloads: nextAllowDownloads,
-      antiCapture: nextAntiCapture,
+    const nextSettings: OwnerSettings = {
+      ...(prevSettings || {}),
+      allowDownloads: hasAllowDownloads
+        ? (req.body.allowDownloads as boolean)
+        : isDownloadsAllowed(uid),
+      antiCapture: hasAntiCapture
+        ? (req.body.antiCapture as boolean)
+        : isAntiCaptureEnabled(uid),
     };
+
+    if (hasAdultVisibility) {
+      nextSettings.adultVisibility = req.body.adultVisibility as AdultVisibility;
+    }
+    if (hasAdultLockType) {
+      nextSettings.adultLockType = req.body.adultLockType as LockType;
+    }
+
+    if (removeAdultPassword) {
+      delete nextSettings.adultSecretSalt;
+      delete nextSettings.adultSecretHash;
+      nextSettings.adultSecretVersion = (prevSettings?.adultSecretVersion ?? 0) + 1;
+    } else if (hasAdultSecret) {
+      const targetLockType: LockType =
+        hasAdultLockType
+          ? (req.body.adultLockType as LockType)
+          : prevSettings?.adultLockType === 'password'
+            ? 'password'
+            : 'pin';
+      const errMsg = validateSecretInput(targetLockType, req.body.adultSecret);
+      if (errMsg) {
+        res.status(400).json({ error: errMsg });
+        return;
+      }
+      const { salt, hash } = hashSecret(req.body.adultSecret.trim());
+      nextSettings.adultLockType = targetLockType;
+      nextSettings.adultSecretSalt = salt;
+      nextSettings.adultSecretHash = hash;
+      nextSettings.adultSecretVersion = (prevSettings?.adultSecretVersion ?? 0) + 1;
+    }
+
+    store.ownerSettings[uid] = nextSettings;
     try {
       await persistStore();
     } catch {
@@ -1442,8 +1687,9 @@ async function startServer() {
     }
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.json({
-      allowDownloads: nextAllowDownloads,
-      antiCapture: nextAntiCapture,
+      allowDownloads: nextSettings.allowDownloads,
+      antiCapture: nextSettings.antiCapture !== false,
+      adultSettings: getOwnerAdultMeta(uid),
     });
   });
 
@@ -1463,6 +1709,7 @@ async function startServer() {
         category: categorizeFile(f.originalName, f.mimeType),
         folder: f.folder,
         createdAt: f.createdAt,
+        isAdult: Boolean(f.isAdult),
         canPreviewInline: canPreviewInline(f.mimeType, f.originalName),
         previewKind: getPreviewKind(f.originalName, f.mimeType),
         streamToken: signToken({
@@ -1478,6 +1725,245 @@ async function startServer() {
       files: ownerFiles,
       allowDownloads: isDownloadsAllowed(uid),
       antiCapture: isAntiCaptureEnabled(uid),
+      adultSettings: getOwnerAdultMeta(uid),
+      seriesMeta: getOwnerSeriesMeta(uid),
+      isAdmin: isAdminRequest(req),
+    });
+  });
+
+  app.patch('/api/vault/series-meta', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    const seriesKey =
+      typeof req.body?.seriesKey === 'string' ? req.body.seriesKey.trim().slice(0, 160) : '';
+    if (!seriesKey) {
+      res.status(400).json({ error: 'Clé de série invalide.' });
+      return;
+    }
+
+    await syncStoreFromS3(true);
+    const prevSettings = store.ownerSettings[uid]
+      ? { ...store.ownerSettings[uid], seriesMeta: { ...(store.ownerSettings[uid].seriesMeta || {}) } }
+      : undefined;
+
+    const currentMeta = { ...(store.ownerSettings[uid]?.seriesMeta || {}) };
+    const coverFileId =
+      typeof req.body?.coverFileId === 'string' && req.body.coverFileId.trim()
+        ? req.body.coverFileId.trim()
+        : undefined;
+    const synopsis =
+      typeof req.body?.synopsis === 'string'
+        ? req.body.synopsis.trim().slice(0, 400)
+        : undefined;
+
+    if (coverFileId) {
+      const ownsFile = store.files.some((f) => f.id === coverFileId && f.ownerUid === uid);
+      if (!ownsFile) {
+        res.status(400).json({ error: 'Image de couverture introuvable dans votre espace.' });
+        return;
+      }
+    }
+
+    if (!coverFileId && !synopsis) {
+      delete currentMeta[seriesKey];
+    } else {
+      currentMeta[seriesKey] = {
+        ...(coverFileId ? { coverFileId } : {}),
+        ...(synopsis ? { synopsis } : {}),
+      };
+    }
+
+    // Keep metadata bounded
+    const keys = Object.keys(currentMeta);
+    if (keys.length > 200) {
+      res.status(400).json({ error: 'Nombre maximal de métadonnées de séries atteint.' });
+      return;
+    }
+
+    store.ownerSettings[uid] = {
+      ...(store.ownerSettings[uid] || { allowDownloads: true }),
+      seriesMeta: currentMeta,
+    };
+
+    try {
+      await persistStore();
+    } catch {
+      if (prevSettings) {
+        store.ownerSettings[uid] = prevSettings;
+      } else {
+        delete store.ownerSettings[uid];
+      }
+      res.status(502).json({ error: 'Impossible d’enregistrer les infos de série.' });
+      return;
+    }
+
+    res.json({ seriesMeta: currentMeta });
+  });
+
+  app.post('/api/track/visit', (req, res) => {
+    const ip =
+      (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() ||
+      req.socket.remoteAddress ||
+      'unknown';
+    const now = Date.now();
+    const lastHit = visitRateMap.get(ip) ?? 0;
+    if (now - lastHit < 20_000) {
+      res.json({ ok: true });
+      return;
+    }
+    visitRateMap.set(ip, now);
+    if (visitRateMap.size > 5000) {
+      visitRateMap.clear();
+    }
+
+    const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+    const today = new Date(now).toISOString().slice(0, 10);
+    const visitorHash = crypto
+      .createHmac('sha256', SESSION_SECRET)
+      .update(`${today}|${ip}|${ua}`)
+      .digest('hex')
+      .slice(0, 16);
+
+    const a = ensureAnalytics();
+    a.totalVisits += 1;
+    a.dailyVisits[today] = (a.dailyVisits[today] ?? 0) + 1;
+    if (!a.dailyUniqueHashes[today]) {
+      a.dailyUniqueHashes[today] = [];
+    }
+    if (
+      a.dailyUniqueHashes[today].length < 5000 &&
+      !a.dailyUniqueHashes[today].includes(visitorHash)
+    ) {
+      a.dailyUniqueHashes[today].push(visitorHash);
+    }
+    pruneAnalytics(a);
+    scheduleAnalyticsFlush();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/vault/stats', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    await syncStoreFromS3();
+    const uid = req.authUid!;
+    const ownerShares = store.shares.filter((s) => s.ownerUid === uid);
+    const ownerFilesCount = store.files.filter((f) => f.ownerUid === uid).length;
+    const ownerReports = (store.reports || [])
+      .filter((r) => r.ownerUid === uid)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.json({
+      isAdmin: isAdminRequest(req),
+      totalFiles: ownerFilesCount,
+      totalShares: ownerShares.length,
+      activeShares: ownerShares.filter(
+        (s) => s.isActive && (!s.expiresAt || Date.now() <= Date.parse(s.expiresAt)),
+      ).length,
+      totalShareUnlocks: ownerShares.reduce((sum, s) => sum + (s.accessCount || 0), 0),
+      openReportsCount: ownerReports.filter((r) => !r.resolved).length,
+      shares: ownerShares
+        .map((s) => ({
+          id: s.id,
+          slug: s.slug,
+          title: s.title,
+          accessCount: s.accessCount || 0,
+          lastAccessAt: s.lastAccessAt,
+          isActive: s.isActive,
+        }))
+        .sort((a, b) => b.accessCount - a.accessCount),
+      reports: ownerReports,
+    });
+  });
+
+  app.patch('/api/vault/reports/:reportId', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    await syncStoreFromS3(true);
+    const uid = req.authUid!;
+    const report = (store.reports || []).find((r) => r.id === req.params.reportId);
+    if (!report) {
+      res.status(404).json({ error: 'Signalement introuvable.' });
+      return;
+    }
+    if (report.ownerUid !== uid && !isAdminRequest(req)) {
+      res.status(403).json({ error: 'Action non autorisée.' });
+      return;
+    }
+    const prevResolved = report.resolved;
+    report.resolved = req.body?.resolved !== false;
+    try {
+      await persistStore();
+    } catch {
+      report.resolved = prevResolved;
+      res.status(502).json({ error: 'Impossible de mettre à jour le signalement.' });
+      return;
+    }
+    res.json({ report });
+  });
+
+  app.get('/api/admin/stats', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!isAdminRequest(req)) {
+      res.status(403).json({ error: 'Accès strictement réservé à l’administrateur.' });
+      return;
+    }
+    if (analyticsDirty) {
+      analyticsDirty = false;
+      lastAnalyticsFlushAt = Date.now();
+      await persistStore().catch(() => {});
+    }
+    await syncStoreFromS3();
+    const a = ensureAnalytics();
+    const now = Date.now();
+    const today = new Date(now).toISOString().slice(0, 10);
+
+    const unique7 = new Set<string>();
+    const unique30 = new Set<string>();
+    const dailySeries: Array<{ date: string; visits: number; unique: number }> = [];
+
+    for (let i = 29; i >= 0; i--) {
+      const day = new Date(now - i * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const hashes = a.dailyUniqueHashes[day] || [];
+      for (const h of hashes) {
+        unique30.add(h);
+        if (i < 7) unique7.add(h);
+      }
+      if (i < 14) {
+        dailySeries.push({
+          date: day,
+          visits: a.dailyVisits[day] || 0,
+          unique: hashes.length,
+        });
+      }
+    }
+
+    const creatorsSet = new Set<string>();
+    for (const f of store.files) creatorsSet.add(f.ownerUid);
+    for (const s of store.shares) creatorsSet.add(s.ownerUid);
+
+    const allReports = [...(store.reports || [])].sort((x, y) =>
+      y.createdAt.localeCompare(x.createdAt),
+    );
+
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.json({
+      totalVisits: a.totalVisits || 0,
+      visitsToday: a.dailyVisits[today] || 0,
+      uniqueToday: (a.dailyUniqueHashes[today] || []).length,
+      uniqueLast7Days: unique7.size,
+      uniqueLast30Days: unique30.size,
+      dailySeries,
+      totalCreators: creatorsSet.size,
+      totalFiles: store.files.length,
+      totalShares: store.shares.length,
+      totalShareUnlocks: store.shares.reduce((sum, s) => sum + (s.accessCount || 0), 0),
+      openReportsCount: allReports.filter((r) => !r.resolved).length,
+      topShares: [...store.shares]
+        .sort((x, y) => (y.accessCount || 0) - (x.accessCount || 0))
+        .slice(0, 10)
+        .map((s) => ({
+          slug: s.slug,
+          title: s.title,
+          ownerName: s.ownerName,
+          accessCount: s.accessCount || 0,
+          lastAccessAt: s.lastAccessAt,
+        })),
+      recentReports: allReports.slice(0, 20),
     });
   });
 
@@ -1502,6 +1988,7 @@ async function startServer() {
       }
 
       const folder = sanitizeFolderName(req.body?.folder);
+      const isAdultFlag = req.body?.isAdult === 'true' || req.body?.isAdult === true;
       const nowIso = new Date().toISOString();
       const nowMs = Date.now();
       const created: StoredFileRecord[] = [];
@@ -1537,6 +2024,7 @@ async function startServer() {
             folder,
             blobName,
             createdAt: nowIso,
+            isAdult: isAdultFlag,
           };
           created.push(record);
         }
@@ -1605,6 +2093,7 @@ async function startServer() {
           category: categorizeFile(f.originalName, f.mimeType),
           folder: f.folder,
           createdAt: f.createdAt,
+          isAdult: Boolean(f.isAdult),
           canPreviewInline: canPreviewInline(f.mimeType, f.originalName),
           previewKind: getPreviewKind(f.originalName, f.mimeType),
           streamToken: signToken({
@@ -1629,6 +2118,7 @@ async function startServer() {
 
     const prevName = file.originalName;
     const prevFolder = file.folder;
+    const prevIsAdult = file.isAdult;
 
     if (typeof req.body?.originalName === 'string' && req.body.originalName.trim()) {
       file.originalName = sanitizeFileName(req.body.originalName);
@@ -1636,12 +2126,16 @@ async function startServer() {
     if (typeof req.body?.folder === 'string') {
       file.folder = sanitizeFolderName(req.body.folder);
     }
+    if (typeof req.body?.isAdult === 'boolean') {
+      file.isAdult = req.body.isAdult;
+    }
 
     try {
       await persistStore();
     } catch {
       file.originalName = prevName;
       file.folder = prevFolder;
+      file.isAdult = prevIsAdult;
       res.status(502).json({
         error: 'Impossible d’enregistrer la modification sur le stockage.',
       });
@@ -1658,6 +2152,7 @@ async function startServer() {
         category: categorizeFile(file.originalName, file.mimeType),
         folder: file.folder,
         createdAt: file.createdAt,
+        isAdult: Boolean(file.isAdult),
         canPreviewInline: canPreviewInline(file.mimeType, file.originalName),
         previewKind: getPreviewKind(file.originalName, file.mimeType),
       },
@@ -1973,8 +2468,11 @@ async function startServer() {
     }
 
     const isExpired = Boolean(share.expiresAt && Date.now() > Date.parse(share.expiresAt));
+    const adultMeta = getOwnerAdultMeta(share.ownerUid);
     const activeFilesCount = store.files.filter(
-      (f) => f.ownerUid === share.ownerUid,
+      (f) =>
+        f.ownerUid === share.ownerUid &&
+        (adultMeta.adultVisibility !== 'hidden' || !f.isAdult),
     ).length;
 
     res.json({
@@ -2069,6 +2567,95 @@ async function startServer() {
     });
   });
 
+  app.post('/api/share/:slug/unlock-adult', async (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    const slug = req.params.slug;
+    const header = req.headers.authorization;
+    const token = header?.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
+    const sessionPayload = verifyToken(token);
+
+    if (!sessionPayload || sessionPayload.kind !== 'share_session' || sessionPayload.slug !== slug) {
+      res.status(401).json({ error: 'Session principale verrouillée ou expirée.' });
+      return;
+    }
+
+    const clientKey = `${getClientKey(req, slug)}:adult`;
+    const now = Date.now();
+    const tracker = failedVerifyAttempts.get(clientKey);
+    if (tracker && now < tracker.resetAt && tracker.count >= MAX_VERIFY_ATTEMPTS) {
+      const retryAfterSeconds = Math.ceil((tracker.resetAt - now) / 1000);
+      res.status(429).json({
+        error: `Trop de tentatives incorrectes. Réessayez dans ${retryAfterSeconds}s.`,
+        retryAfterSeconds,
+      });
+      return;
+    }
+
+    await syncStoreFromS3(true);
+    const share = store.shares.find((s) => s.slug === slug && s.id === sessionPayload.shareId);
+    if (
+      !share ||
+      !share.isActive ||
+      share.secretVersion !== sessionPayload.secretVersion ||
+      (share.expiresAt && now > Date.parse(share.expiresAt))
+    ) {
+      res.status(403).json({ error: 'L’accès à ce partage a été révoqué ou a expiré.' });
+      return;
+    }
+
+    const ownerSettings = store.ownerSettings?.[share.ownerUid];
+    if (!ownerSettings?.adultSecretSalt || !ownerSettings?.adultSecretHash) {
+      res.status(403).json({
+        error: 'Le code de l’espace 18+ n’a pas encore été configuré par le propriétaire.',
+      });
+      return;
+    }
+
+    const secret = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
+    if (!secret) {
+      res.status(400).json({ error: 'Veuillez saisir le code 18+ requis.' });
+      return;
+    }
+
+    const valid = verifySecret(secret, ownerSettings.adultSecretSalt, ownerSettings.adultSecretHash);
+    if (!valid) {
+      const current = failedVerifyAttempts.get(clientKey);
+      if (!current || now >= current.resetAt) {
+        failedVerifyAttempts.set(clientKey, { count: 1, resetAt: now + VERIFY_WINDOW_MS });
+      } else {
+        current.count += 1;
+      }
+      const remaining = Math.max(
+        0,
+        MAX_VERIFY_ATTEMPTS - (failedVerifyAttempts.get(clientKey)?.count ?? 1),
+      );
+      res.status(401).json({
+        error:
+          remaining > 0
+            ? `Code 18+ incorrect (${remaining} tentative${remaining > 1 ? 's' : ''} restante${remaining > 1 ? 's' : ''}).`
+            : 'Code 18+ incorrect. Accès temporairement bloqué pendant 5 minutes.',
+      });
+      return;
+    }
+
+    failedVerifyAttempts.delete(clientKey);
+    const exp = now + 2 * 60 * 60 * 1000;
+    const adultToken = signToken({
+      kind: 'adult_session',
+      slug: share.slug,
+      shareId: share.id,
+      secretVersion: share.secretVersion,
+      adultUnlocked: true,
+      adultSecretVersion: ownerSettings.adultSecretVersion ?? 0,
+      exp,
+    });
+
+    res.json({
+      adultToken,
+      expiresAt: new Date(exp).toISOString(),
+    });
+  });
+
   app.get('/api/share/:slug/files', async (req, res) => {
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     const slug = req.params.slug;
@@ -2093,53 +2680,194 @@ async function startServer() {
       return;
     }
 
-    const now = Date.now();
-    const sharedFiles = store.files
+    const adultHeader = typeof req.headers['x-adult-token'] === 'string'
+      ? req.headers['x-adult-token'].trim()
+      : '';
+    const adultMeta = getOwnerAdultMeta(share.ownerUid);
+    const adultUnlocked = verifyAdultSessionToken(adultHeader, share);
+    const currentAdultVersion = getOwnerAdultVersion(share.ownerUid);
+
+    const ownerFiles = store.files
       .filter((f) => f.ownerUid === share.ownerUid)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .map((f) => ({
-        id: f.id,
-        originalName: f.originalName,
-        mimeType: f.mimeType,
-        size: f.size,
-        category: categorizeFile(f.originalName, f.mimeType),
-        folder: f.folder,
-        createdAt: f.createdAt,
-        canPreviewInline: canPreviewInline(f.mimeType, f.originalName),
-        previewKind: getPreviewKind(f.originalName, f.mimeType),
-        mediaToken: signToken({
-          kind: 'share_media',
-          slug: share.slug,
-          shareId: share.id,
-          secretVersion: share.secretVersion,
-          fileId: f.id,
-          exp: now + 60 * 60 * 1000,
-        }),
-      }));
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const adultCount = ownerFiles.filter((f) => Boolean(f.isAdult)).length;
+    const hasAdultContent = adultCount > 0;
+
+    const now = Date.now();
+    const sharedFiles = ownerFiles
+      .filter((f) => {
+        if (!f.isAdult) return true;
+        if (adultUnlocked) return true;
+        return adultMeta.adultVisibility !== 'hidden';
+      })
+      .map((f) => {
+        const isAdultFile = Boolean(f.isAdult);
+        const isLockedAdult = isAdultFile && !adultUnlocked;
+        if (isLockedAdult) {
+          return {
+            id: f.id,
+            originalName: f.originalName,
+            mimeType: f.mimeType,
+            size: f.size,
+            category: categorizeFile(f.originalName, f.mimeType),
+            folder: f.folder,
+            createdAt: f.createdAt,
+            canPreviewInline: false,
+            previewKind: getPreviewKind(f.originalName, f.mimeType),
+            isAdult: true,
+            isLockedAdult: true,
+            mediaToken: '',
+          };
+        }
+        return {
+          id: f.id,
+          originalName: f.originalName,
+          mimeType: f.mimeType,
+          size: f.size,
+          category: categorizeFile(f.originalName, f.mimeType),
+          folder: f.folder,
+          createdAt: f.createdAt,
+          canPreviewInline: canPreviewInline(f.mimeType, f.originalName),
+          previewKind: getPreviewKind(f.originalName, f.mimeType),
+          isAdult: isAdultFile,
+          isLockedAdult: false,
+          mediaToken: signToken({
+            kind: 'share_media',
+            slug: share.slug,
+            shareId: share.id,
+            secretVersion: share.secretVersion,
+            adultUnlocked: isAdultFile ? true : undefined,
+            adultSecretVersion: isAdultFile ? currentAdultVersion : undefined,
+            fileId: f.id,
+            exp: now + 60 * 60 * 1000,
+          }),
+        };
+      });
+
+    // Redact coverFileId if it points to a locked 18+ file so nothing leaks
+    const rawMeta = getOwnerSeriesMeta(share.ownerUid);
+    const lockedIds = new Set(sharedFiles.filter((f) => f.isLockedAdult).map((f) => f.id));
+    const safeSeriesMeta: Record<string, SeriesMetaEntry> = {};
+    for (const [key, entry] of Object.entries(rawMeta)) {
+      const cover = entry.coverFileId && !lockedIds.has(entry.coverFileId)
+        ? entry.coverFileId
+        : undefined;
+      if (cover || entry.synopsis) {
+        safeSeriesMeta[key] = {
+          ...(cover ? { coverFileId: cover } : {}),
+          ...(entry.synopsis ? { synopsis: entry.synopsis } : {}),
+        };
+      }
+    }
 
     res.json({
       title: share.title,
       ownerName: share.ownerName,
       allowDownloads: isDownloadsAllowed(share.ownerUid),
       antiCapture: isAntiCaptureEnabled(share.ownerUid),
+      adultVisibility: adultMeta.adultVisibility,
+      adultLockType: adultMeta.adultLockType,
+      hasAdultPassword: adultMeta.hasAdultPassword,
+      hasAdultContent,
+      adultCount,
+      adultUnlocked,
+      seriesMeta: safeSeriesMeta,
       files: sharedFiles,
     });
+  });
+
+  app.post('/api/share/:slug/report', async (req, res) => {
+    const slug = req.params.slug;
+    const header = req.headers.authorization;
+    const token = header?.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
+    const sessionPayload = verifyToken(token);
+    if (!sessionPayload || sessionPayload.kind !== 'share_session' || sessionPayload.slug !== slug) {
+      res.status(401).json({ error: 'Session principale verrouillée ou expirée.' });
+      return;
+    }
+
+    const clientKey = `${getClientKey(req, slug)}:report`;
+    const now = Date.now();
+    const lastReport = visitRateMap.get(clientKey) ?? 0;
+    if (now - lastReport < 30_000) {
+      res.status(429).json({ error: 'Merci de patienter avant d’envoyer un autre signalement.' });
+      return;
+    }
+    visitRateMap.set(clientKey, now);
+
+    await syncStoreFromS3(true);
+    const share = store.shares.find((s) => s.slug === slug && s.id === sessionPayload.shareId);
+    if (!share || !share.isActive) {
+      res.status(403).json({ error: 'Partage indisponible.' });
+      return;
+    }
+
+    const fileId = typeof req.body?.fileId === 'string' ? req.body.fileId.trim() : '';
+    const file = store.files.find((f) => f.id === fileId && f.ownerUid === share.ownerUid);
+    if (!file) {
+      res.status(404).json({ error: 'Fichier introuvable.' });
+      return;
+    }
+
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 80)
+        : 'Lecture impossible';
+    const note =
+      typeof req.body?.note === 'string' && req.body.note.trim()
+        ? req.body.note.trim().slice(0, 300)
+        : undefined;
+
+    if (!store.reports) store.reports = [];
+    const report: BrokenFileReport = {
+      id: crypto.randomUUID(),
+      ownerUid: share.ownerUid,
+      shareSlug: share.slug,
+      shareTitle: share.title,
+      fileId: file.id,
+      fileName: file.originalName,
+      reason,
+      ...(note ? { note } : {}),
+      createdAt: new Date(now).toISOString(),
+      resolved: false,
+    };
+    store.reports.unshift(report);
+    if (store.reports.length > 200) {
+      store.reports.length = 200;
+    }
+
+    try {
+      await persistStore();
+    } catch {
+      store.reports.shift();
+      res.status(502).json({ error: 'Impossible d’enregistrer le signalement.' });
+      return;
+    }
+
+    res.status(201).json({ ok: true, id: report.id });
   });
 
   app.get('/api/share/:slug/media/:fileId', async (req, res) => {
     const { slug, fileId } = req.params;
     const mt = typeof req.query.mt === 'string' ? req.query.mt : '';
+    const at = typeof req.query.at === 'string' ? req.query.at : '';
+    const adultHeader = typeof req.headers['x-adult-token'] === 'string'
+      ? req.headers['x-adult-token'].trim()
+      : '';
     const header = req.headers.authorization;
     const bearer = header?.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
 
     let authorizedShareId: string | undefined;
     let authorizedVersion: number | undefined;
+    let mediaTokenPayload: SignedTokenPayload | null = null;
 
     if (mt) {
       const p = verifyToken(mt);
       if (p && p.kind === 'share_media' && p.slug === slug && p.fileId === fileId) {
         authorizedShareId = p.shareId;
         authorizedVersion = p.secretVersion;
+        mediaTokenPayload = p;
       }
     } else if (bearer) {
       const p = verifyToken(bearer);
@@ -2172,6 +2900,24 @@ async function startServer() {
       return;
     }
 
+    if (file.isAdult) {
+      const ownerSettings = store.ownerSettings?.[share.ownerUid];
+      const currentAdultVersion = ownerSettings?.adultSecretVersion ?? 0;
+      const hasAdultSecret = Boolean(ownerSettings?.adultSecretSalt && ownerSettings?.adultSecretHash);
+      const tokenAuthorized = Boolean(
+        hasAdultSecret &&
+          mediaTokenPayload?.adultUnlocked === true &&
+          mediaTokenPayload?.adultSecretVersion === currentAdultVersion,
+      );
+      const headerAuthorized = verifyAdultSessionToken(adultHeader || at, share);
+      if (!tokenAuthorized && !headerAuthorized) {
+        res.status(403).json({
+          error: 'Contenu réservé 18+. Veuillez saisir le second code d’accès.',
+        });
+        return;
+      }
+    }
+
     const forceDownload = req.query.download === '1';
     if (forceDownload && !isDownloadsAllowed(share.ownerUid)) {
       res.status(403).json({
@@ -2180,7 +2926,7 @@ async function startServer() {
       return;
     }
     const inlineTextMode = req.query.inline === 'text';
-    await sendFileStream(req, res, file, forceDownload, inlineTextMode, 600);
+    await sendFileStream(req, res, file, forceDownload, inlineTextMode, file.isAdult ? 120 : 600);
   });
 
   // =========================================================================

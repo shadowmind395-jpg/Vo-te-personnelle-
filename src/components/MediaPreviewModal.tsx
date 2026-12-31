@@ -1,23 +1,33 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Download,
   EyeOff,
   FileText,
   Film,
+  Flag,
   Loader2,
   Maximize2,
   Minimize2,
   Music,
+  Play,
   RefreshCw,
+  RotateCcw,
+  RotateCw,
   ScrollText,
   ShieldAlert,
+  Subtitles,
+  SunMedium,
   Table2,
   X,
 } from 'lucide-react';
-import { categoryLabel, formatBytes, formatDate } from '../utils/format';
+import { categoryLabel, formatBytes, formatDate, formatDuration } from '../utils/format';
+import { getReadingProgress, saveReadingProgress } from '../utils/readingProgress';
+import { findAdjacentEpisode } from '../utils/series';
+import { findMatchingSubtitle, srtToVtt } from '../utils/subtitles';
 import { useAntiCapture } from '../utils/useAntiCapture';
 import { ComicArchiveReader } from './ComicArchiveReader';
 import { HtmlArtifactReader } from './HtmlArtifactReader';
@@ -35,10 +45,15 @@ export interface PreviewableItem {
   createdAt: string;
   canPreviewInline: boolean;
   previewKind: PreviewKind;
+  isAdult?: boolean;
   inlineUrl: string;
   inlineTextUrl: string;
   downloadUrl: string;
 }
+
+const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 2] as const;
+const AUTO_NEXT_SECONDS = 5;
+const AUTO_SCROLL_PX_PER_SEC = [0, 38, 78, 135] as const;
 
 interface MediaPreviewModalProps {
   items: PreviewableItem[];
@@ -48,6 +63,7 @@ interface MediaPreviewModalProps {
   onClose: () => void;
   onChangeIndex: (index: number) => void;
   onProgressUpdated?: (fileId: string) => void;
+  onReportIssue?: (fileId: string, reason: string, note: string) => Promise<void>;
 }
 
 function parseDelimitedText(raw: string, delimiter: string): string[][] {
@@ -146,6 +162,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   onClose,
   onChangeIndex,
   onProgressUpdated,
+  onReportIssue,
 }) => {
   const item = items[currentIndex];
   const [textContent, setTextContent] = useState<string | null>(null);
@@ -157,20 +174,180 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const [retryToken, setRetryToken] = useState(0);
   const [photoScrollMode, setPhotoScrollMode] = useState<'fit' | 'webtoon'>('fit');
   const [immersiveMode, setImmersiveMode] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [videoEnded, setVideoEnded] = useState(false);
+  const [autoNextCountdown, setAutoNextCountdown] = useState<number | null>(null);
+  const [resumedNotice, setResumedNotice] = useState<string | null>(null);
+  const [readingTone, setReadingTone] = useState<'normal' | 'dim' | 'sepia'>('normal');
+  const [autoScrollLevel, setAutoScrollLevel] = useState<0 | 1 | 2 | 3>(0);
+  const [subtitleUrl, setSubtitleUrl] = useState<string | null>(null);
+  const [subtitlesEnabled, setSubtitlesEnabled] = useState(true);
+  const [doubleTapBadge, setDoubleTapBadge] = useState<'-10s' | '+10s' | null>(null);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportReason, setReportReason] = useState('Lecture impossible');
+  const [reportNote, setReportNote] = useState('');
+  const [reportSending, setReportSending] = useState(false);
+  const [reportSent, setReportSent] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const lastSavedTimeRef = useRef<number>(0);
+  const restoredForIdRef = useRef<string | null>(null);
+  const lastTapRef = useRef<{ side: 'left' | 'right'; at: number } | null>(null);
   const { shieldActive, captureNoticeActive, dismissShield } = useAntiCapture(antiCapture);
 
-  const photoItems = items.filter((i) => i.previewKind === 'image');
+  const adjacent = useMemo(() => {
+    if (!item) return null;
+    return findAdjacentEpisode(items, item);
+  }, [items, item]);
+
+  const seriesPrevIndex = adjacent?.prev
+    ? items.findIndex((x) => x.id === adjacent.prev!.id)
+    : -1;
+  const seriesNextIndex = adjacent?.next
+    ? items.findIndex((x) => x.id === adjacent.next!.id)
+    : -1;
+
+  const isVideo = item?.previewKind === 'video';
+  const useStrictSeriesNav = Boolean(adjacent?.isSameSeries || isVideo);
+
+  const prevTargetIndex = useStrictSeriesNav
+    ? seriesPrevIndex
+    : currentIndex > 0
+      ? currentIndex - 1
+      : -1;
+  const nextTargetIndex = useStrictSeriesNav
+    ? seriesNextIndex
+    : currentIndex < items.length - 1
+      ? currentIndex + 1
+      : -1;
+
+  const hasPrev = prevTargetIndex !== -1;
+  const hasNext = nextTargetIndex !== -1;
+  const nextChapterItem =
+    adjacent?.next && seriesNextIndex !== -1 ? adjacent.next : undefined;
+  const nextChapterTitle = nextChapterItem?.originalName;
+  const handleNextChapter =
+    nextChapterItem && seriesNextIndex !== -1
+      ? () => onChangeIndex(seriesNextIndex)
+      : undefined;
+
+  const photoItems = useMemo(() => {
+    if (adjacent?.isSameSeries) {
+      const sameSeriesPhotos = adjacent.seriesItems.filter((i) => i.previewKind === 'image');
+      if (sameSeriesPhotos.length > 0) return sameSeriesPhotos;
+    }
+    return items.filter((i) => i.previewKind === 'image');
+  }, [adjacent, items]);
+
   const isDelimitedFile = Boolean(
     item && /\.(csv|tsv)$/i.test(item.originalName),
   );
   const csvDelimiter = item && /\.tsv$/i.test(item.originalName) ? '\t' : ';';
 
+  const matchedSubtitle = useMemo(() => {
+    if (!item || item.previewKind !== 'video') return null;
+    return findMatchingSubtitle(item, items);
+  }, [item, items]);
+
+  useEffect(() => {
+    let revokedUrl: string | null = null;
+    setSubtitleUrl(null);
+    if (!matchedSubtitle) return;
+    const controller = new AbortController();
+    fetch(matchedSubtitle.inlineTextUrl, { signal: controller.signal })
+      .then((r) => (r.ok ? r.text() : ''))
+      .then((raw) => {
+        if (!raw.trim()) return;
+        const vtt = srtToVtt(raw);
+        const blob = new Blob([vtt], { type: 'text/vtt;charset=utf-8' });
+        revokedUrl = URL.createObjectURL(blob);
+        setSubtitleUrl(revokedUrl);
+      })
+      .catch(() => {});
+    return () => {
+      controller.abort();
+      if (revokedUrl) URL.revokeObjectURL(revokedUrl);
+    };
+  }, [matchedSubtitle]);
+
+  // Toggle video textTrack mode cleanly when CC button changes
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || !el.textTracks) return;
+    for (let i = 0; i < el.textTracks.length; i++) {
+      el.textTracks[i].mode = subtitlesEnabled ? 'showing' : 'hidden';
+    }
+  }, [subtitlesEnabled, subtitleUrl, item?.id]);
+
+  // Hands-free Auto-Scroll for vertical webtoons, PDF, CBZ, HTML, Office/EPUB
+  useEffect(() => {
+    if (autoScrollLevel === 0) return;
+    const pxPerSec = AUTO_SCROLL_PX_PER_SEC[autoScrollLevel];
+    let rafId = 0;
+    let lastTs = performance.now();
+    let accum = 0;
+
+    const findScrollTarget = (): HTMLElement | null => {
+      const root = viewportRef.current;
+      if (!root) return null;
+      const candidates = root.querySelectorAll<HTMLElement>('*');
+      for (const el of candidates) {
+        const style = window.getComputedStyle(el);
+        if (
+          (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+          el.scrollHeight > el.clientHeight + 20
+        ) {
+          return el;
+        }
+      }
+      return null;
+    };
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, (now - lastTs) / 1000);
+      lastTs = now;
+      const target = findScrollTarget();
+      if (target) {
+        accum += pxPerSec * dt;
+        if (accum >= 1) {
+          const step = Math.floor(accum);
+          accum -= step;
+          target.scrollTop += step;
+          if (target.scrollTop + target.clientHeight >= target.scrollHeight - 2) {
+            setAutoScrollLevel(0);
+            return;
+          }
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [autoScrollLevel, item?.id]);
+
+  useEffect(() => {
+    if (!doubleTapBadge) return;
+    const t = window.setTimeout(() => setDoubleTapBadge(null), 650);
+    return () => window.clearTimeout(t);
+  }, [doubleTapBadge]);
+
   useEffect(() => {
     setMediaErrorMsg(null);
     setTextContent(null);
+    setAutoScrollLevel(0);
+    setReportOpen(false);
+    setReportSent(false);
+    setReportError(null);
     setTextTruncated(false);
     setTextError(null);
     setTextLoading(false);
+    setVideoEnded(false);
+    setAutoNextCountdown(null);
+    setResumedNotice(null);
+    lastSavedTimeRef.current = 0;
+    restoredForIdRef.current = null;
     if (!item) return;
 
     if (item.previewKind === 'text') {
@@ -202,6 +379,37 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   }, [item, retryToken]);
 
   useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate, item?.id]);
+
+  // 5-second cancellable auto-play countdown when a video ends and has a next episode in the same series
+  useEffect(() => {
+    if (autoNextCountdown === null) return;
+    if (autoNextCountdown <= 0) {
+      if (seriesNextIndex !== -1) {
+        setAutoNextCountdown(null);
+        setVideoEnded(false);
+        onChangeIndex(seriesNextIndex);
+      } else {
+        setAutoNextCountdown(null);
+      }
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setAutoNextCountdown((prev) => (prev === null ? null : prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [autoNextCountdown, seriesNextIndex, onChangeIndex]);
+
+  useEffect(() => {
+    if (!resumedNotice) return;
+    const timer = window.setTimeout(() => setResumedNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [resumedNotice]);
+
+  useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (immersiveMode) {
@@ -210,23 +418,37 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           onClose();
         }
       }
-      if (e.key === 'ArrowLeft' && currentIndex > 0) onChangeIndex(currentIndex - 1);
-      if (e.key === 'ArrowRight' && currentIndex < items.length - 1) {
-        onChangeIndex(currentIndex + 1);
-      }
+      if (e.key === 'ArrowLeft' && hasPrev) onChangeIndex(prevTargetIndex);
+      if (e.key === 'ArrowRight' && hasNext) onChangeIndex(nextTargetIndex);
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [currentIndex, items.length, immersiveMode, onChangeIndex, onClose]);
+  }, [hasPrev, hasNext, prevTargetIndex, nextTargetIndex, immersiveMode, onChangeIndex, onClose]);
 
   if (!item) return null;
 
-  const hasPrev = currentIndex > 0;
-  const hasNext = currentIndex < items.length - 1;
-  const nextChapterTitle = hasNext ? items[currentIndex + 1].originalName : undefined;
-  const handleNextChapter = hasNext
-    ? () => onChangeIndex(currentIndex + 1)
-    : undefined;
+  const persistVideoPosition = (videoEl: HTMLVideoElement, forceCompleted = false) => {
+    if (!Number.isFinite(videoEl.duration) || videoEl.duration <= 0) return;
+    const current = Math.max(0, videoEl.currentTime || 0);
+    const duration = videoEl.duration;
+    const completed = forceCompleted || current / duration >= 0.95;
+    saveReadingProgress(item.id, {
+      currentTime: completed ? duration : current,
+      duration,
+      completed,
+    });
+    lastSavedTimeRef.current = current;
+    onProgressUpdated?.(item.id);
+  };
+
+  const handleSeekBy = (deltaSeconds: number) => {
+    const el = videoRef.current;
+    if (!el) return;
+    const maxTime = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
+    el.currentTime = Math.min(maxTime, Math.max(0, el.currentTime + deltaSeconds));
+    setVideoEnded(false);
+    setAutoNextCountdown(null);
+  };
 
   const isScrollableReader =
     item.previewKind === 'pdf' ||
@@ -234,6 +456,44 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     item.previewKind === 'cbz' ||
     item.previewKind === 'office' ||
     item.previewKind === 'epub';
+
+  const canAutoScroll = isScrollableReader || (item.previewKind === 'image' && photoScrollMode === 'webtoon');
+
+  const toneFilterStyle: React.CSSProperties | undefined =
+    readingTone === 'dim'
+      ? { filter: 'brightness(0.72)' }
+      : readingTone === 'sepia'
+        ? { filter: 'brightness(0.84) sepia(0.32)' }
+        : undefined;
+
+  const handleVideoDoubleTap = (side: 'left' | 'right') => {
+    const now = Date.now();
+    const prev = lastTapRef.current;
+    if (prev && prev.side === side && now - prev.at < 320) {
+      const delta = side === 'left' ? -10 : 10;
+      handleSeekBy(delta);
+      setDoubleTapBadge(side === 'left' ? '-10s' : '+10s');
+      lastTapRef.current = null;
+    } else {
+      lastTapRef.current = { side, at: now };
+    }
+  };
+
+  const handleSubmitReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onReportIssue) return;
+    setReportSending(true);
+    setReportError(null);
+    try {
+      await onReportIssue(item.id, reportReason, reportNote);
+      setReportSent(true);
+      setReportNote('');
+    } catch (err) {
+      setReportError(err instanceof Error ? err.message : 'Erreur lors du signalement.');
+    } finally {
+      setReportSending(false);
+    }
+  };
 
   return (
     <div
@@ -265,20 +525,68 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               <span className="hidden sm:inline">{formatDate(item.createdAt)}</span>
               <span aria-hidden="true">·</span>
               <span>
-                {currentIndex + 1} / {items.length}
+                {adjacent?.isSameSeries && adjacent.currentIndex !== -1
+                  ? `${adjacent.currentLabel || `Ép. ${adjacent.currentIndex + 1}`} (${adjacent.currentIndex + 1}/${adjacent.seriesItems.length})`
+                  : `${currentIndex + 1} / ${items.length}`}
               </span>
+              {item.isAdult && (
+                <span className="px-1.5 py-0.5 text-[10px] font-bold bg-rose-600/20 text-rose-300 border border-rose-500/40 rounded">
+                  18+
+                </span>
+              )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {hasNext && (
               <button
                 type="button"
-                onClick={handleNextChapter}
+                onClick={() => onChangeIndex(nextTargetIndex)}
                 className="hidden md:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
-                <span>Suivant</span>
+                <span>{useStrictSeriesNav ? 'Ép. suivant' : 'Suivant'}</span>
                 <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {/* Night dimmer / Sepia toggle */}
+            <button
+              type="button"
+              onClick={() =>
+                setReadingTone((t) =>
+                  t === 'normal' ? 'dim' : t === 'dim' ? 'sepia' : 'normal',
+                )
+              }
+              title="Confort nocturne (Normal / Tamisé / Sépia)"
+              className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                readingTone === 'normal'
+                  ? 'text-slate-200 bg-slate-800 hover:bg-slate-700'
+                  : 'text-amber-200 bg-amber-600/30 border border-amber-500/40'
+              }`}
+            >
+              <SunMedium className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">
+                {readingTone === 'normal' ? 'Clair' : readingTone === 'dim' ? 'Tamisé' : 'Sépia'}
+              </span>
+            </button>
+
+            {canAutoScroll && (
+              <button
+                type="button"
+                onClick={() =>
+                  setAutoScrollLevel((lvl) => ((lvl + 1) % 4) as 0 | 1 | 2 | 3)
+                }
+                title="Défilement automatique mains libres"
+                className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                  autoScrollLevel > 0
+                    ? 'text-white bg-blue-600 hover:bg-blue-500'
+                    : 'text-slate-200 bg-slate-800 hover:bg-slate-700'
+                }`}
+              >
+                <ScrollText className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">
+                  {autoScrollLevel === 0 ? 'Auto' : `Auto ${autoScrollLevel}x`}
+                </span>
               </button>
             )}
 
@@ -301,6 +609,21 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                     <span className="hidden sm:inline">Ajuster</span>
                   </>
                 )}
+              </button>
+            )}
+
+            {onReportIssue && (
+              <button
+                type="button"
+                onClick={() => {
+                  setReportOpen(true);
+                  setReportSent(false);
+                  setReportError(null);
+                }}
+                title="Signaler un problème de lecture"
+                className="p-2 text-slate-300 hover:text-amber-300 hover:bg-slate-800 rounded-lg transition-colors shrink-0"
+              >
+                <Flag className="w-4 h-4" />
               </button>
             )}
 
@@ -360,12 +683,16 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
       )}
 
       {/* Main Viewport */}
-      <div className="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden">
-        {hasPrev && !isScrollableReader && (
+      <div
+        ref={viewportRef}
+        style={toneFilterStyle}
+        className="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden"
+      >
+        {hasPrev && !isScrollableReader && !isVideo && (
           <button
             type="button"
-            onClick={() => onChangeIndex(currentIndex - 1)}
-            aria-label="Fichier précédent"
+            onClick={() => onChangeIndex(prevTargetIndex)}
+            aria-label={useStrictSeriesNav ? 'Épisode précédent' : 'Fichier précédent'}
             className="absolute left-3 sm:left-4 z-10 p-2.5 sm:p-3 rounded-lg bg-slate-900/80 hover:bg-slate-800 text-white border border-slate-700 transition-colors"
           >
             <ChevronLeft className="w-5 h-5" />
@@ -465,25 +792,301 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             </div>
           )
         ) : item.previewKind === 'video' && !mediaErrorMsg ? (
-          <div className="w-full h-full p-4 md:p-8 flex items-center justify-center">
-            <video
-              key={`${item.id}-${retryToken}`}
-              src={item.inlineUrl}
-              controls
-              controlsList={allowDownloads ? undefined : 'nodownload'}
-              disablePictureInPicture={antiCapture}
-              onContextMenu={
-                allowDownloads && !antiCapture ? undefined : (e) => e.preventDefault()
-              }
-              onError={() => {
-                void diagnoseMediaLoadFailure(item.inlineUrl, 'video').then((msg) =>
-                  setMediaErrorMsg(msg),
-                );
-              }}
-              playsInline
-              preload="metadata"
-              className="max-h-full max-w-full rounded-lg bg-black"
-            />
+          <div className="w-full h-full flex flex-col items-center justify-center p-3 sm:p-6 gap-3 overflow-hidden">
+            <div className="relative flex-1 min-h-0 w-full flex items-center justify-center">
+              <video
+                ref={videoRef}
+                key={`${item.id}-${retryToken}`}
+                src={item.inlineUrl}
+                controls
+                controlsList={allowDownloads ? undefined : 'nodownload'}
+                disablePictureInPicture={antiCapture}
+                onContextMenu={
+                  allowDownloads && !antiCapture ? undefined : (e) => e.preventDefault()
+                }
+                onLoadedMetadata={(e) => {
+                  const el = e.currentTarget;
+                  el.playbackRate = playbackRate;
+                  if (restoredForIdRef.current !== item.id) {
+                    restoredForIdRef.current = item.id;
+                    const saved = getReadingProgress(item.id);
+                    if (
+                      saved &&
+                      typeof saved.currentTime === 'number' &&
+                      saved.currentTime > 5 &&
+                      !saved.completed &&
+                      Number.isFinite(el.duration) &&
+                      el.duration > 0 &&
+                      saved.currentTime / el.duration < 0.95
+                    ) {
+                      el.currentTime = saved.currentTime;
+                      lastSavedTimeRef.current = saved.currentTime;
+                      setResumedNotice(`Repris à ${formatDuration(saved.currentTime)}`);
+                    }
+                  }
+                }}
+                onTimeUpdate={(e) => {
+                  const el = e.currentTarget;
+                  if (Math.abs(el.currentTime - lastSavedTimeRef.current) >= 3) {
+                    persistVideoPosition(el);
+                  }
+                }}
+                onPause={(e) => {
+                  persistVideoPosition(e.currentTarget);
+                }}
+                onPlay={() => {
+                  setVideoEnded(false);
+                  setAutoNextCountdown(null);
+                }}
+                onEnded={(e) => {
+                  persistVideoPosition(e.currentTarget, true);
+                  setVideoEnded(true);
+                  if (seriesNextIndex !== -1) {
+                    setAutoNextCountdown(AUTO_NEXT_SECONDS);
+                  } else {
+                    setAutoNextCountdown(null);
+                  }
+                }}
+                onError={() => {
+                  void diagnoseMediaLoadFailure(item.inlineUrl, 'video').then((msg) =>
+                    setMediaErrorMsg(msg),
+                  );
+                }}
+                playsInline
+                preload="metadata"
+                className="max-h-full max-w-full rounded-lg bg-black"
+              >
+                {subtitleUrl && (
+                  <track
+                    kind="subtitles"
+                    src={subtitleUrl}
+                    srcLang="fr"
+                    label={matchedSubtitle?.originalName || 'Sous-titres'}
+                    default
+                  />
+                )}
+              </video>
+
+              {/* Double-tap seek zones on mobile (leave bottom bar unobstructed for native controls) */}
+              {!videoEnded && (
+                <>
+                  <div
+                    onClick={() => handleVideoDoubleTap('left')}
+                    className="sm:hidden absolute left-0 top-0 bottom-16 w-1/4 z-10"
+                    aria-hidden="true"
+                  />
+                  <div
+                    onClick={() => handleVideoDoubleTap('right')}
+                    className="sm:hidden absolute right-0 top-0 bottom-16 w-1/4 z-10"
+                    aria-hidden="true"
+                  />
+                </>
+              )}
+
+              {doubleTapBadge && (
+                <div className="pointer-events-none absolute z-20 px-4 py-2 rounded-full bg-slate-900/90 border border-slate-700 text-sm font-bold text-white tabular-nums">
+                  {doubleTapBadge}
+                </div>
+              )}
+
+              {videoEnded && (
+                <div className="absolute inset-0 z-20 bg-slate-950/88 backdrop-blur-sm flex items-center justify-center p-4 rounded-lg">
+                  <div className="max-w-md w-full bg-slate-900 border border-slate-700 rounded-xl p-6 text-center text-white shadow-2xl">
+                    {adjacent?.next && seriesNextIndex !== -1 ? (
+                      <>
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-blue-400 mb-1.5">
+                          Épisode suivant
+                        </p>
+                        <h4 className="text-base font-semibold text-white mb-2 break-words">
+                          {adjacent.next.originalName}
+                        </h4>
+                        {autoNextCountdown !== null ? (
+                          <p className="text-xs text-slate-300 mb-5 tabular-nums">
+                            Lecture automatique dans{' '}
+                            <span className="font-bold text-white">{autoNextCountdown}s</span>…
+                          </p>
+                        ) : (
+                          <p className="text-xs text-slate-400 mb-5">
+                            Lecture automatique annulée.
+                          </p>
+                        )}
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAutoNextCountdown(null);
+                              setVideoEnded(false);
+                              onChangeIndex(seriesNextIndex);
+                            }}
+                            className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors"
+                          >
+                            <Play className="w-4 h-4 fill-current" />
+                            <span>Lire maintenant</span>
+                          </button>
+                          {autoNextCountdown !== null ? (
+                            <button
+                              type="button"
+                              onClick={() => setAutoNextCountdown(null)}
+                              className="px-4 py-2.5 text-sm font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors"
+                            >
+                              Annuler
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setVideoEnded(false);
+                                if (videoRef.current) {
+                                  videoRef.current.currentTime = 0;
+                                  void videoRef.current.play().catch(() => {});
+                                }
+                              }}
+                              className="px-4 py-2.5 text-sm font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors"
+                            >
+                              Revoir
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="w-12 h-12 rounded-xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center mx-auto mb-3">
+                          <CheckCircle2 className="w-6 h-6" />
+                        </div>
+                        <h4 className="text-base font-semibold text-white mb-1.5">
+                          Vous êtes à jour sur cette série !
+                        </h4>
+                        <p className="text-xs text-slate-400 mb-5">
+                          {adjacent?.seriesTitle
+                            ? `Dernier épisode disponible pour « ${adjacent.seriesTitle} ».`
+                            : 'Fin de la lecture.'}
+                        </p>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVideoEnded(false);
+                              if (videoRef.current) {
+                                videoRef.current.currentTime = 0;
+                                void videoRef.current.play().catch(() => {});
+                              }
+                            }}
+                            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Revoir l’épisode</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={onClose}
+                            className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors"
+                          >
+                            Fermer
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Advanced video control bar */}
+            <div className="w-full max-w-3xl flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl shrink-0">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleSeekBy(-10)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors tabular-nums"
+                  title="Reculer de 10 secondes"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>-10s</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSeekBy(10)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors tabular-nums"
+                  title="Avancer de 10 secondes"
+                >
+                  <span>+10s</span>
+                  <RotateCw className="w-3.5 h-3.5" />
+                </button>
+
+                <div className="hidden sm:flex items-center gap-0.5 ml-1 bg-slate-950/60 border border-slate-800 rounded-lg p-0.5">
+                  {SPEED_OPTIONS.map((rate) => (
+                    <button
+                      key={rate}
+                      type="button"
+                      onClick={() => setPlaybackRate(rate)}
+                      className={`px-2 py-1 text-[11px] font-semibold rounded-md transition-colors tabular-nums ${
+                        playbackRate === rate
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {rate}x
+                    </button>
+                  ))}
+                </div>
+
+                <select
+                  aria-label="Vitesse de lecture"
+                  value={playbackRate}
+                  onChange={(e) => setPlaybackRate(Number(e.target.value))}
+                  className="sm:hidden px-2 py-1.5 text-xs font-medium bg-slate-800 text-white border border-slate-700 rounded-lg"
+                >
+                  {SPEED_OPTIONS.map((rate) => (
+                    <option key={rate} value={rate}>
+                      {rate}x
+                    </option>
+                  ))}
+                </select>
+
+                {subtitleUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setSubtitlesEnabled((s) => !s)}
+                    title={subtitlesEnabled ? 'Masquer les sous-titres' : 'Afficher les sous-titres'}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
+                      subtitlesEnabled
+                        ? 'bg-emerald-600/25 text-emerald-300 border border-emerald-500/40'
+                        : 'bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    <Subtitles className="w-3.5 h-3.5" />
+                    <span>CC</span>
+                  </button>
+                )}
+
+                {resumedNotice && (
+                  <span className="hidden md:inline-block ml-2 text-[11px] font-medium text-emerald-400 tabular-nums">
+                    {resumedNotice}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={!hasPrev}
+                  onClick={() => hasPrev && onChangeIndex(prevTargetIndex)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed rounded-lg transition-colors"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Ép. préc.</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasNext}
+                  onClick={() => hasNext && onChangeIndex(nextTargetIndex)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-35 disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed rounded-lg transition-colors"
+                >
+                  <span>Ép. suiv.</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
           </div>
         ) : item.previewKind === 'audio' && !mediaErrorMsg ? (
           <div className="w-full max-w-md mx-4 bg-slate-900 border border-slate-800 rounded-xl p-8 text-center">
@@ -693,17 +1296,90 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           </div>
         )}
 
-        {hasNext && !isScrollableReader && (
+        {hasNext && !isScrollableReader && !isVideo && (
           <button
             type="button"
-            onClick={() => onChangeIndex(currentIndex + 1)}
-            aria-label="Fichier suivant"
+            onClick={() => onChangeIndex(nextTargetIndex)}
+            aria-label={useStrictSeriesNav ? 'Épisode suivant' : 'Fichier suivant'}
             className="absolute right-3 sm:right-4 z-10 p-2.5 sm:p-3 rounded-lg bg-slate-900/80 hover:bg-slate-800 text-white border border-slate-700 transition-colors"
           >
             <ChevronRight className="w-5 h-5" />
           </button>
         )}
       </div>
+
+      {reportOpen && onReportIssue && (
+        <div
+          className="fixed inset-0 z-[55] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setReportOpen(false)}
+        >
+          <form
+            onSubmit={(e) => void handleSubmitReport(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm bg-slate-900 border border-slate-700 rounded-2xl p-5 text-white space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h4 className="text-sm font-bold flex items-center gap-2">
+                <Flag className="w-4 h-4 text-amber-400" />
+                <span>Signaler un problème</span>
+              </h4>
+              <button
+                type="button"
+                onClick={() => setReportOpen(false)}
+                className="p-1 text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {reportSent ? (
+              <div className="text-center py-3 space-y-3">
+                <p className="text-xs text-emerald-400 font-medium">
+                  Merci ! Votre signalement a bien été transmis au propriétaire.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setReportOpen(false)}
+                  className="px-4 py-2 text-xs font-semibold bg-blue-600 rounded-lg"
+                >
+                  Fermer
+                </button>
+              </div>
+            ) : (
+              <>
+                <p className="text-[11px] text-slate-400 truncate">{item.originalName}</p>
+                <select
+                  value={reportReason}
+                  onChange={(e) => setReportReason(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-slate-950 border border-slate-700 rounded-lg text-white"
+                >
+                  <option value="Lecture impossible">Lecture impossible / écran noir</option>
+                  <option value="Son absent ou décalé">Son absent ou décalé</option>
+                  <option value="Sous-titres décalés">Sous-titres manquants ou décalés</option>
+                  <option value="Mauvais épisode / ordre">Mauvais épisode / mauvais ordre</option>
+                </select>
+                <textarea
+                  rows={2}
+                  maxLength={300}
+                  value={reportNote}
+                  onChange={(e) => setReportNote(e.target.value)}
+                  placeholder="Précision facultative (ex. téléphone utilisé)..."
+                  className="w-full px-3 py-2 text-xs bg-slate-950 border border-slate-700 rounded-lg text-white placeholder-slate-500"
+                />
+                {reportError && <p className="text-xs text-rose-400">{reportError}</p>}
+                <button
+                  type="submit"
+                  disabled={reportSending}
+                  className="w-full py-2 text-xs font-semibold bg-amber-600 hover:bg-amber-500 disabled:opacity-50 rounded-lg"
+                >
+                  {reportSending ? 'Envoi...' : 'Envoyer le signalement'}
+                </button>
+              </>
+            )}
+          </form>
+        </div>
+      )}
 
       {shieldActive && (
         <div className="fixed inset-0 z-[60] bg-slate-950 flex items-center justify-center p-6">

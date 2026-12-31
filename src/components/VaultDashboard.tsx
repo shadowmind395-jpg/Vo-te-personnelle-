@@ -13,7 +13,9 @@ import {
   Film,
   FolderInput,
   FolderPlus,
+  Heart,
   KeyRound,
+  Layers,
   LayoutGrid,
   List,
   Lock,
@@ -21,8 +23,10 @@ import {
   Music,
   PauseCircle,
   Pencil,
+  Play,
   Search,
   Share2,
+  ShieldCheck,
   Trash2,
   UploadCloud,
   X,
@@ -32,24 +36,41 @@ import {
   categoryLabel,
   formatBytes,
   formatDate,
+  formatDuration,
   getShareUrl,
+  isNewFile,
+  matchesSearch,
   naturalCompare,
 } from '../utils/format';
 import {
+  getFavoriteSeriesKeys,
+  toggleFavoriteSeries,
+} from '../utils/favorites';
+import {
   getAllReadingProgress,
+  hasInProgressState,
+  isItemCompleted,
   type ReadingProgressEntry,
 } from '../utils/readingProgress';
+import { groupIntoSeries, type SeriesGroup } from '../utils/series';
 import { MediaPreviewModal, type PreviewableItem } from './MediaPreviewModal';
+import { PWAInstallButton } from './PWAInstallButton';
+import { SeriesModal } from './SeriesModal';
 import { ShareModal } from './ShareModal';
+import { StatsPanel } from './StatsPanel';
+import { ThemeToggle } from './ThemeToggle';
 import type {
+  AdultSettingsSummary,
+  AdultVisibility,
   FileCategory,
   LockType,
+  SeriesMetaMap,
   ShareLink,
   VaultFile,
   VaultProfile,
 } from '../types';
 
-type DashboardTab = 'files' | 'media' | 'shares' | 'account';
+type DashboardTab = 'files' | 'media' | 'shares' | 'stats' | 'account';
 
 interface VaultDashboardProps {
   user: User;
@@ -79,14 +100,22 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   const [dragOver, setDragOver] = useState(false);
   const [uploadFolder, setUploadFolder] = useState('Général');
   const [customFolder, setCustomFolder] = useState('');
+  const [uploadIsAdult, setUploadIsAdult] = useState(false);
 
   // Filters & view
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | FileCategory>('all');
+  const [adultFilter, setAdultFilter] = useState<'all' | 'standard' | 'adult'>('all');
   const [folderFilter, setFolderFilter] = useState<string>('all');
   const [sortOrder, setSortOrder] = useState<'recent' | 'natural'>('recent');
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [viewMode, setViewMode] = useState<'grid' | 'list' | 'series'>('grid');
+  const [activeSeriesKey, setActiveSeriesKey] = useState<string | null>(null);
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
+  const [seriesMeta, setSeriesMeta] = useState<SeriesMetaMap>({});
+  const [favoriteKeys, setFavoriteKeys] = useState<string[]>(() =>
+    getFavoriteSeriesKeys(),
+  );
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
 
   // Series/Folder move modal
   const [moveModalState, setMoveModalState] = useState<{
@@ -135,6 +164,20 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileSavedMsg, setProfileSavedMsg] = useState<string | null>(null);
 
+  // 18+ secondary lock settings
+  const [adultSettings, setAdultSettings] = useState<AdultSettingsSummary>({
+    hasAdultPassword: false,
+    adultLockType: 'pin',
+    adultVisibility: 'visible_locked',
+  });
+  const [adultLockTypeInput, setAdultLockTypeInput] = useState<LockType>('pin');
+  const [adultVisibilityInput, setAdultVisibilityInput] =
+    useState<AdultVisibility>('visible_locked');
+  const [adultSecretInput, setAdultSecretInput] = useState('');
+  const [savingAdultSettings, setSavingAdultSettings] = useState(false);
+  const [adultSavedMsg, setAdultSavedMsg] = useState<string | null>(null);
+  const [adultErrorMsg, setAdultErrorMsg] = useState<string | null>(null);
+
   useEffect(() => {
     setVaultNameInput(profile.vaultName);
     setDisplayNameInput(profile.displayName);
@@ -170,6 +213,17 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
 
       setFiles(Array.isArray(filesData.files) ? filesData.files : []);
       setShares(Array.isArray(sharesData.shares) ? sharesData.shares : []);
+      if (filesData.seriesMeta && typeof filesData.seriesMeta === 'object') {
+        setSeriesMeta(filesData.seriesMeta as SeriesMetaMap);
+      }
+      if (filesData.adultSettings) {
+        const meta = filesData.adultSettings as AdultSettingsSummary;
+        setAdultSettings(meta);
+        setAdultLockTypeInput(meta.adultLockType === 'password' ? 'password' : 'pin');
+        setAdultVisibilityInput(
+          meta.adultVisibility === 'hidden' ? 'hidden' : 'visible_locked',
+        );
+      }
 
       const desiredAllowDownloads = profile.allowDownloads !== false;
       const desiredAntiCapture = profile.antiCapture !== false;
@@ -226,6 +280,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         const xhr = new XMLHttpRequest();
         const formData = new FormData();
         formData.append('folder', targetFolder);
+        formData.append('isAdult', uploadIsAdult ? 'true' : 'false');
         formData.append('files', file);
 
         const labelPrefix = total > 1 ? `(${index + 1}/${total}) ` : '';
@@ -679,8 +734,177 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     return Array.from(set);
   }, [files]);
 
+  const handleToggleFileAdult = async (file: VaultFile) => {
+    const nextIsAdult = !file.isAdult;
+    setErrorMsg(null);
+    try {
+      const token = await getIdToken();
+      const res = await fetch(`/api/vault/files/${encodeURIComponent(file.id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ isAdult: nextIsAdult }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Impossible de modifier le statut 18+.');
+      setFiles((prev) =>
+        prev.map((f) => (f.id === file.id ? { ...f, isAdult: nextIsAdult } : f)),
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erreur de mise à jour 18+.');
+    }
+  };
+
+  const handleBulkSetAdult = async (nextIsAdult: boolean) => {
+    if (selectedFileIds.length === 0) return;
+    setErrorMsg(null);
+    try {
+      const token = await getIdToken();
+      const idSet = new Set(selectedFileIds);
+      await Promise.all(
+        selectedFileIds.map(async (id) => {
+          const res = await fetch(`/api/vault/files/${encodeURIComponent(id)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ isAdult: nextIsAdult }),
+          });
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            throw new Error(data.error || 'Erreur lors de la mise à jour 18+.');
+          }
+        }),
+      );
+      setFiles((prev) =>
+        prev.map((f) => (idSet.has(f.id) ? { ...f, isAdult: nextIsAdult } : f)),
+      );
+      setSelectedFileIds([]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erreur de mise à jour 18+.');
+    }
+  };
+
+  const handleSaveAdultSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdultSavedMsg(null);
+    setAdultErrorMsg(null);
+    const trimmed = adultSecretInput.trim();
+    if (!trimmed && !adultSettings.hasAdultPassword) {
+      setAdultErrorMsg(
+        adultLockTypeInput === 'pin'
+          ? 'Veuillez saisir un code PIN (4 à 8 chiffres).'
+          : 'Veuillez saisir un mot de passe (4 caractères minimum).',
+      );
+      return;
+    }
+    setSavingAdultSettings(true);
+    try {
+      const token = await getIdToken();
+      const body: Record<string, unknown> = {
+        adultLockType: adultLockTypeInput,
+        adultVisibility: adultVisibilityInput,
+      };
+      if (trimmed) {
+        body.adultSecret = trimmed;
+      }
+      const res = await fetch('/api/vault/settings', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAdultErrorMsg(data.error || 'Impossible d’enregistrer les réglages 18+.');
+        return;
+      }
+      if (data.adultSettings) {
+        setAdultSettings(data.adultSettings as AdultSettingsSummary);
+      }
+      setAdultSecretInput('');
+      setAdultSavedMsg(
+        trimmed
+          ? 'Code 18+ enregistré. Les anciennes sessions 18+ ont été révoquées.'
+          : 'Réglages 18+ mis à jour.',
+      );
+    } catch {
+      setAdultErrorMsg('Erreur réseau lors de l’enregistrement.');
+    } finally {
+      setSavingAdultSettings(false);
+    }
+  };
+
+  const handleUpdateAdultVisibility = async (nextVis: AdultVisibility) => {
+    setAdultVisibilityInput(nextVis);
+    setAdultSavedMsg(null);
+    setAdultErrorMsg(null);
+    try {
+      const token = await getIdToken();
+      const res = await fetch('/api/vault/settings', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ adultVisibility: nextVis }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAdultErrorMsg(data.error || 'Erreur lors de la mise à jour.');
+        return;
+      }
+      if (data.adultSettings) {
+        setAdultSettings(data.adultSettings as AdultSettingsSummary);
+      }
+      setAdultSavedMsg('Visibilité de l’espace 18+ mise à jour.');
+    } catch {
+      setAdultErrorMsg('Erreur réseau.');
+    }
+  };
+
+  const handleRemoveAdultPassword = async () => {
+    setSavingAdultSettings(true);
+    setAdultSavedMsg(null);
+    setAdultErrorMsg(null);
+    try {
+      const token = await getIdToken();
+      const res = await fetch('/api/vault/settings', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ removeAdultPassword: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAdultErrorMsg(data.error || 'Impossible de supprimer le code 18+.');
+        return;
+      }
+      if (data.adultSettings) {
+        setAdultSettings(data.adultSettings as AdultSettingsSummary);
+      }
+      setAdultSecretInput('');
+      setAdultSavedMsg('Code 18+ retiré. L’espace 18+ reste verrouillé jusqu’à définition d’un nouveau code.');
+    } catch {
+      setAdultErrorMsg('Erreur réseau.');
+    } finally {
+      setSavingAdultSettings(false);
+    }
+  };
+
+  const adultFilesCount = useMemo(
+    () => files.filter((f) => Boolean(f.isAdult)).length,
+    [files],
+  );
+
   const filteredFiles = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
     const list = files.filter((f) => {
       if (
         activeTab === 'media' &&
@@ -691,13 +915,11 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       ) {
         return false;
       }
+      if (adultFilter === 'adult' && !f.isAdult) return false;
+      if (adultFilter === 'standard' && f.isAdult) return false;
       if (categoryFilter !== 'all' && f.category !== categoryFilter) return false;
       if (folderFilter !== 'all' && f.folder !== folderFilter) return false;
-      if (
-        q &&
-        !f.originalName.toLowerCase().includes(q) &&
-        !f.folder.toLowerCase().includes(q)
-      ) {
+      if (!matchesSearch(searchQuery, f.originalName, f.folder)) {
         return false;
       }
       return true;
@@ -707,7 +929,77 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       return [...list].sort((a, b) => naturalCompare(a.originalName, b.originalName));
     }
     return [...list].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }, [files, activeTab, categoryFilter, folderFilter, searchQuery, sortOrder]);
+  }, [files, activeTab, adultFilter, categoryFilter, folderFilter, searchQuery, sortOrder]);
+
+  const seriesGroups: SeriesGroup<VaultFile>[] = useMemo(() => {
+    const groups = groupIntoSeries(filteredFiles);
+    if (onlyFavorites) {
+      return groups.filter((g) => favoriteKeys.includes(g.key));
+    }
+    return groups;
+  }, [filteredFiles, onlyFavorites, favoriteKeys]);
+
+  const activeSeries = useMemo(
+    () => seriesGroups.find((g) => g.key === activeSeriesKey) || null,
+    [seriesGroups, activeSeriesKey],
+  );
+
+  const availableImageFiles = useMemo(
+    () =>
+      files
+        .filter((f) => f.previewKind === 'image')
+        .map((f) => ({ id: f.id, originalName: f.originalName })),
+    [files],
+  );
+
+  const getFileInlineUrl = useCallback(
+    (fileId?: string) => {
+      if (!fileId) return undefined;
+      const found = files.find((f) => f.id === fileId && f.previewKind === 'image');
+      if (!found) return undefined;
+      return `/api/vault/files/${encodeURIComponent(found.id)}/content?st=${encodeURIComponent(found.streamToken || '')}`;
+    },
+    [files],
+  );
+
+  const handleToggleFavoriteSeries = (seriesKey: string) => {
+    setFavoriteKeys(toggleFavoriteSeries(seriesKey));
+  };
+
+  const handleSaveSeriesMeta = async (
+    seriesKey: string,
+    meta: { coverFileId?: string; synopsis?: string },
+  ) => {
+    const token = await getIdToken();
+    const res = await fetch('/api/vault/series-meta', {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        seriesKey,
+        coverFileId: meta.coverFileId || '',
+        synopsis: meta.synopsis || '',
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Impossible d’enregistrer les infos de série.');
+    }
+    if (data.seriesMeta && typeof data.seriesMeta === 'object') {
+      setSeriesMeta(data.seriesMeta as SeriesMetaMap);
+    }
+  };
+
+  const resumeItems = useMemo(() => {
+    return files
+      .filter((f) => hasInProgressState(progressMap[f.id]))
+      .sort((a, b) =>
+        (progressMap[b.id]?.updatedAt || '').localeCompare(progressMap[a.id]?.updatedAt || ''),
+      )
+      .slice(0, 8);
+  }, [files, progressMap]);
 
   const previewItems: PreviewableItem[] = useMemo(
     () =>
@@ -723,6 +1015,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
           createdAt: f.createdAt,
           canPreviewInline: f.canPreviewInline,
           previewKind: f.previewKind,
+          isAdult: f.isAdult,
           inlineUrl: base,
           inlineTextUrl: `${base}&inline=text`,
           downloadUrl: `${base}&download=1`,
@@ -780,6 +1073,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 ['files', 'Mes fichiers'],
                 ['media', 'Webtoons & Médias'],
                 ['shares', 'Liens partagés'],
+                ['stats', 'Statistiques'],
                 ['account', 'Mon compte'],
               ] as const
             ).map(([tab, label]) => (
@@ -798,7 +1092,9 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             ))}
           </nav>
 
-          <div className="shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
+            <ThemeToggle />
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -933,6 +1229,22 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   </div>
                 )}
 
+                <label
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border cursor-pointer transition-colors whitespace-nowrap ${
+                    uploadIsAdult
+                      ? 'bg-rose-50 text-rose-700 border-rose-300'
+                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={uploadIsAdult}
+                    onChange={(e) => setUploadIsAdult(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                  />
+                  <span>18+</span>
+                </label>
+
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
@@ -943,6 +1255,71 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* Reprendre la lecture shelf */}
+            {resumeItems.length > 0 && (
+              <section>
+                <h2 className="text-sm font-bold text-slate-900 mb-3 flex items-center gap-2">
+                  <Play className="w-4 h-4 text-blue-600 fill-current" />
+                  <span>Reprendre la lecture</span>
+                </h2>
+                <div className="flex gap-3 overflow-x-auto pb-2 -mx-1 px-1">
+                  {resumeItems.map((file) => {
+                    const prog = progressMap[file.id];
+                    const pct =
+                      prog?.duration && prog.duration > 0 && typeof prog.currentTime === 'number'
+                        ? Math.min(100, Math.round((prog.currentTime / prog.duration) * 100))
+                        : prog?.totalPages && prog.totalPages > 0 && typeof prog.page === 'number'
+                          ? Math.min(100, Math.round((prog.page / prog.totalPages) * 100))
+                          : 0;
+                    const idx = filteredFiles.findIndex((x) => x.id === file.id);
+                    return (
+                      <button
+                        key={file.id}
+                        type="button"
+                        onClick={() => {
+                          if (idx !== -1) {
+                            setPreviewIndex(idx);
+                          } else {
+                            setAdultFilter('all');
+                            setCategoryFilter('all');
+                            setFolderFilter('all');
+                            setSearchQuery('');
+                          }
+                        }}
+                        className="w-60 shrink-0 bg-white border border-slate-200 hover:border-blue-300 rounded-xl p-3.5 text-left transition-colors flex flex-col gap-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-blue-700 bg-blue-50 px-2 py-0.5 rounded tabular-nums">
+                            {typeof prog?.currentTime === 'number' && prog.currentTime > 0
+                              ? `À ${formatDuration(prog.currentTime)}`
+                              : prog?.page
+                                ? `Page ${prog.page}`
+                                : 'En cours'}
+                          </span>
+                          {file.isAdult && (
+                            <span className="text-[10px] font-bold text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded">
+                              18+
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs font-semibold text-slate-900 truncate">
+                          {file.originalName}
+                        </p>
+                        {pct > 0 && (
+                          <div className="h-1 w-full bg-slate-100 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-blue-600 rounded-full"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
 
             {/* Filter, Search, Sort & Selection Bar */}
             <div className="flex flex-col xl:flex-row items-stretch xl:items-center justify-between gap-4">
@@ -974,6 +1351,43 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                     ))}
                   </div>
                 )}
+
+                <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setAdultFilter('all')}
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                      adultFilter === 'all'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Tout
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAdultFilter('standard')}
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                      adultFilter === 'standard'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Standard
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAdultFilter('adult')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                      adultFilter === 'adult'
+                        ? 'bg-rose-600 text-white shadow-xs'
+                        : 'text-rose-700 hover:bg-rose-100'
+                    }`}
+                  >
+                    <Lock className="w-3 h-3" />
+                    <span>18+ ({adultFilesCount})</span>
+                  </button>
+                </div>
 
                 <select
                   aria-label="Filtrer par série ou dossier"
@@ -1022,6 +1436,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                     type="button"
                     onClick={() => setViewMode('grid')}
                     aria-label="Vue grille"
+                    title="Vue grille"
                     className={`p-1.5 rounded-md transition-colors ${
                       viewMode === 'grid'
                         ? 'bg-white text-slate-900 shadow-xs'
@@ -1032,8 +1447,23 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setViewMode('series')}
+                    aria-label="Vue séries"
+                    title="Regrouper en séries"
+                    className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                      viewMode === 'series'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Séries</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setViewMode('list')}
                     aria-label="Vue liste"
+                    title="Vue liste"
                     className={`p-1.5 rounded-md transition-colors ${
                       viewMode === 'list'
                         ? 'bg-white text-slate-900 shadow-xs'
@@ -1069,6 +1499,21 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   >
                     <FolderInput className="w-3.5 h-3.5" />
                     <span>Classer dans une série</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleBulkSetAdult(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-rose-600/90 hover:bg-rose-600 text-white rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Marquer 18+</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleBulkSetAdult(false)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <span>Retirer 18+</span>
                   </button>
                   <button
                     type="button"
@@ -1123,6 +1568,156 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   </button>
                 )}
               </div>
+            ) : viewMode === 'series' ? (
+              <div className="space-y-4">
+                {favoriteKeys.length > 0 && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setOnlyFavorites((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
+                        onlyFavorites
+                          ? 'bg-rose-600 text-white border-rose-600'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Heart className={`w-3.5 h-3.5 ${onlyFavorites ? 'fill-current' : ''}`} />
+                      <span>Favoris ({favoriteKeys.length})</span>
+                    </button>
+                  </div>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                {seriesGroups.map((group) => {
+                  const completedCount = group.items.filter((it) =>
+                    isItemCompleted(progressMap[it.id]),
+                  ).length;
+                  const unwatchedCount = group.items.length - completedCount;
+                  const nextToWatch =
+                    group.items.find((it) => hasInProgressState(progressMap[it.id])) ||
+                    group.items.find((it) => !isItemCompleted(progressMap[it.id])) ||
+                    group.items[0];
+                  const isResuming =
+                    Boolean(nextToWatch) && hasInProgressState(progressMap[nextToWatch.id]);
+                  const isFav = favoriteKeys.includes(group.key);
+                  const meta = seriesMeta[group.key];
+                  const coverUrl = getFileInlineUrl(meta?.coverFileId);
+
+                  return (
+                    <article
+                      key={group.key}
+                      className={`bg-white border rounded-xl overflow-hidden flex flex-col transition-colors ${
+                        group.isAdult
+                          ? 'border-rose-200 hover:border-rose-300'
+                          : 'border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      {coverUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveSeriesKey(group.key)}
+                          className="relative h-32 w-full bg-slate-900 overflow-hidden block"
+                        >
+                          <img
+                            src={coverUrl}
+                            alt={group.title}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setActiveSeriesKey(group.key)}
+                        className="p-5 text-left flex-1 flex flex-col gap-2.5"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                              {group.isAdult && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-bold bg-rose-100 text-rose-700 rounded">
+                                  18+
+                                </span>
+                              )}
+                              {group.hasNew && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-blue-100 text-blue-700 rounded">
+                                  Nouveau
+                                </span>
+                              )}
+                              {unwatchedCount > 0 && completedCount > 0 && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-800 rounded tabular-nums">
+                                  {unwatchedCount} non vu{unwatchedCount > 1 ? 's' : ''}
+                                </span>
+                              )}
+                            </div>
+                            <h3 className="text-base font-bold text-slate-900 line-clamp-2">
+                              {group.title}
+                            </h3>
+                          </div>
+                          <div
+                            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                              group.isAdult
+                                ? 'bg-rose-50 text-rose-600'
+                                : 'bg-blue-50 text-blue-600'
+                            }`}
+                          >
+                            <Layers className="w-5 h-5" />
+                          </div>
+                        </div>
+
+                        {meta?.synopsis && (
+                          <p className="text-xs text-slate-600 line-clamp-2">
+                            {meta.synopsis}
+                          </p>
+                        )}
+
+                        <div className="text-xs text-slate-500 tabular-nums mt-auto">
+                          {group.items.length} épisode{group.items.length > 1 ? 's' : ''}
+                          {group.folder && group.folder !== 'Général' ? ` · ${group.folder}` : ''}
+                          {completedCount > 0
+                            ? ` · ${completedCount}/${group.items.length} vu${completedCount > 1 ? 's' : ''}`
+                            : ''}
+                        </div>
+                      </button>
+
+                      <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between gap-2 bg-slate-50/50">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const idx = filteredFiles.findIndex((x) => x.id === nextToWatch.id);
+                            if (idx !== -1) setPreviewIndex(idx);
+                          }}
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-600 hover:text-blue-700"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          <span>{isResuming ? 'Reprendre' : 'Commencer'}</span>
+                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleFavoriteSeries(group.key)}
+                            aria-label={isFav ? 'Retirer des favoris' : 'Ajouter aux favoris'}
+                            className={`p-1 rounded-md transition-colors ${
+                              isFav
+                                ? 'text-rose-600 hover:bg-rose-50'
+                                : 'text-slate-400 hover:text-rose-600 hover:bg-slate-100'
+                            }`}
+                          >
+                            <Heart className={`w-3.5 h-3.5 ${isFav ? 'fill-current' : ''}`} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setActiveSeriesKey(group.key)}
+                            className="text-xs font-medium text-slate-600 hover:text-slate-900"
+                          >
+                            Épisodes ({group.items.length})
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+                </div>
+              </div>
             ) : viewMode === 'grid' ? (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
                 {filteredFiles.map((file, index) => {
@@ -1130,6 +1725,9 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   const inlineUrl = `/api/vault/files/${encodeURIComponent(file.id)}/content?st=${encodeURIComponent(file.streamToken || '')}`;
                   const downloadUrl = `${inlineUrl}&download=1`;
                   const saved = progressMap[file.id];
+                  const isNew = isNewFile(file.createdAt);
+                  const completed = isItemCompleted(saved);
+                  const inProgress = hasInProgressState(saved);
 
                   return (
                     <article
@@ -1137,7 +1735,9 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                       className={`bg-white border rounded-xl overflow-hidden flex flex-col transition-colors ${
                         selected
                           ? 'border-blue-600 ring-1 ring-blue-600'
-                          : 'border-slate-200 hover:border-slate-300'
+                          : file.isAdult
+                            ? 'border-rose-200 hover:border-rose-300'
+                            : 'border-slate-200 hover:border-slate-300'
                       }`}
                     >
                       <div className="relative h-40 bg-slate-100 group">
@@ -1152,6 +1752,26 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                             className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
                           />
                         </label>
+
+                        {(isNew || file.isAdult || completed) && (
+                          <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1">
+                            {isNew && (
+                              <span className="px-1.5 py-0.5 text-[10px] font-bold bg-blue-600 text-white rounded shadow-xs">
+                                Nouveau
+                              </span>
+                            )}
+                            {file.isAdult && (
+                              <span className="px-1.5 py-0.5 text-[10px] font-bold bg-rose-600 text-white rounded shadow-xs">
+                                18+
+                              </span>
+                            )}
+                            {completed && (
+                              <span className="p-0.5 bg-emerald-600 text-white rounded shadow-xs" title="Terminé">
+                                <CheckCircle2 className="w-3 h-3" />
+                              </span>
+                            )}
+                          </div>
+                        )}
 
                         <button
                           type="button"
@@ -1211,7 +1831,15 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                             <span>{formatBytes(file.size)}</span>
                             <span aria-hidden="true">·</span>
                             <span>{file.folder}</span>
-                            {saved?.page && saved.totalPages && (
+                            {inProgress && typeof saved?.currentTime === 'number' && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-blue-700 font-medium">
+                                  À {formatDuration(saved.currentTime)}
+                                </span>
+                              </>
+                            )}
+                            {inProgress && saved?.page && saved.totalPages && (
                               <>
                                 <span aria-hidden="true">·</span>
                                 <span className="text-blue-700 font-medium">
@@ -1228,12 +1856,29 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                             onClick={() => setPreviewIndex(index)}
                             className="text-xs font-medium text-blue-600 hover:text-blue-700"
                           >
-                            {saved?.page && saved.page > 1
-                              ? `Reprendre (p. ${saved.page})`
-                              : 'Lire / Ouvrir'}
+                            {inProgress && typeof saved?.currentTime === 'number'
+                              ? `Reprendre (${formatDuration(saved.currentTime)})`
+                              : inProgress && saved?.page && saved.page > 1
+                                ? `Reprendre (p. ${saved.page})`
+                                : completed
+                                  ? 'Revoir'
+                                  : 'Lire / Ouvrir'}
                           </button>
 
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleFileAdult(file)}
+                              aria-label={file.isAdult ? 'Retirer de 18+' : 'Marquer 18+'}
+                              title={file.isAdult ? 'Retirer de l’espace 18+' : 'Placer dans l’espace 18+'}
+                              className={`px-1.5 py-1 text-[10px] font-bold rounded-md transition-colors ${
+                                file.isAdult
+                                  ? 'bg-rose-100 text-rose-700 hover:bg-rose-200'
+                                  : 'text-slate-400 hover:text-rose-700 hover:bg-rose-50'
+                              }`}
+                            >
+                              18+
+                            </button>
                             <button
                               type="button"
                               onClick={() => openRenameModal(file)}
@@ -1333,14 +1978,26 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                               className="w-4 h-4 rounded border-slate-300 text-blue-600"
                             />
                           </td>
-                          <td className="py-2.5 px-3 font-medium text-slate-900 max-w-xs truncate">
-                            <button
-                              type="button"
-                              onClick={() => setPreviewIndex(index)}
-                              className="hover:text-blue-600 text-left truncate max-w-full"
-                            >
-                              {file.originalName}
-                            </button>
+                          <td className="py-2.5 px-3 font-medium text-slate-900 max-w-xs">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewIndex(index)}
+                                className="hover:text-blue-600 text-left truncate"
+                              >
+                                {file.originalName}
+                              </button>
+                              {isNewFile(file.createdAt) && (
+                                <span className="px-1.5 py-0.5 text-[9px] font-bold bg-blue-100 text-blue-700 rounded shrink-0">
+                                  Nouveau
+                                </span>
+                              )}
+                              {file.isAdult && (
+                                <span className="px-1.5 py-0.5 text-[9px] font-bold bg-rose-100 text-rose-700 rounded shrink-0">
+                                  18+
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-2.5 px-3 text-xs text-slate-600 whitespace-nowrap">
                             {categoryLabel(file.category)}
@@ -1349,9 +2006,13 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                             {file.folder}
                           </td>
                           <td className="py-2.5 px-3 text-xs text-slate-600 text-right tabular-nums whitespace-nowrap">
-                            {saved?.page && saved.totalPages
-                              ? `Page ${saved.page}/${saved.totalPages}`
-                              : '—'}
+                            {isItemCompleted(saved)
+                              ? 'Terminé'
+                              : hasInProgressState(saved) && typeof saved?.currentTime === 'number'
+                                ? `À ${formatDuration(saved.currentTime)}`
+                                : saved?.page && saved.totalPages
+                                  ? `Page ${saved.page}/${saved.totalPages}`
+                                  : '—'}
                           </td>
                           <td className="py-2.5 px-3 text-xs text-slate-600 text-right tabular-nums whitespace-nowrap">
                             {formatBytes(file.size)}
@@ -1360,7 +2021,19 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                             {formatDate(file.createdAt)}
                           </td>
                           <td className="py-2.5 pl-3 pr-4 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-2">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleFileAdult(file)}
+                                title={file.isAdult ? 'Retirer de 18+' : 'Marquer 18+'}
+                                className={`px-1.5 py-0.5 text-[10px] font-bold rounded ${
+                                  file.isAdult
+                                    ? 'bg-rose-100 text-rose-700 hover:bg-rose-200'
+                                    : 'text-slate-400 hover:text-rose-700 hover:bg-rose-50'
+                                }`}
+                              >
+                                18+
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => openRenameModal(file)}
@@ -1590,6 +2263,11 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         )}
 
         {/* ================================================================= */}
+        {/* STATS & ADMIN VIEW */}
+        {/* ================================================================= */}
+        {activeTab === 'stats' && <StatsPanel getIdToken={getIdToken} />}
+
+        {/* ================================================================= */}
         {/* ACCOUNT & SECURITY SETTINGS VIEW */}
         {/* ================================================================= */}
         {activeTab === 'account' && (
@@ -1770,6 +2448,159 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   className="px-5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors"
                 >
                   {savingProfile ? 'Enregistrement...' : 'Enregistrer'}
+                </button>
+              </div>
+            </form>
+
+            {/* Espace 18+ Second Password Card */}
+            <form
+              onSubmit={handleSaveAdultSettings}
+              className="bg-white border border-rose-200 rounded-xl p-6 space-y-5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                    <Lock className="w-4 h-4 text-rose-600" />
+                    <span>Espace 18+ (Second mot de passe)</span>
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                    Protège vos fichiers marqués 18+ par un second code distinct du code
+                    principal de vos liens partagés. Sans ce second code, le serveur
+                    bloque la lecture et les aperçus (erreur 403).
+                  </p>
+                </div>
+                <span
+                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-full shrink-0 ${
+                    adultSettings.hasAdultPassword
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {adultSettings.hasAdultPassword ? 'Actif' : 'À configurer'}
+                </span>
+              </div>
+
+              <div>
+                <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Visibilité sur vos liens partagés (avant saisie du code 18+)
+                </span>
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => void handleUpdateAdultVisibility('visible_locked')}
+                    className={`py-2 px-3 text-xs font-medium rounded-md transition-colors ${
+                      adultVisibilityInput === 'visible_locked'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Visible mais verrouillé
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleUpdateAdultVisibility('hidden')}
+                    className={`py-2 px-3 text-xs font-medium rounded-md transition-colors ${
+                      adultVisibilityInput === 'hidden'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Complètement masqué
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Type de second code
+                </span>
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setAdultLockTypeInput('pin')}
+                    className={`py-2 px-3 text-xs font-medium rounded-md transition-colors ${
+                      adultLockTypeInput === 'pin'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Code PIN (chiffres)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAdultLockTypeInput('password')}
+                    className={`py-2 px-3 text-xs font-medium rounded-md transition-colors ${
+                      adultLockTypeInput === 'password'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Mot de passe
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="adult-secret-input"
+                  className="block text-xs font-medium text-slate-700 mb-1.5"
+                >
+                  {adultSettings.hasAdultPassword
+                    ? 'Nouveau code 18+ (laisser vide pour conserver l’actuel)'
+                    : adultLockTypeInput === 'pin'
+                      ? 'Définir le code PIN 18+ (4 à 8 chiffres)'
+                      : 'Définir le mot de passe 18+'}
+                </label>
+                <div className="relative flex items-center">
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 pointer-events-none" />
+                  <input
+                    id="adult-secret-input"
+                    type="password"
+                    inputMode={adultLockTypeInput === 'pin' ? 'numeric' : 'text'}
+                    value={adultSecretInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAdultSecretInput(
+                        adultLockTypeInput === 'pin' ? val.replace(/\D/g, '').slice(0, 8) : val,
+                      );
+                    }}
+                    placeholder={
+                      adultLockTypeInput === 'pin' ? 'Ex. 2580' : 'Minimum 4 caractères'
+                    }
+                    className="w-full pl-10 pr-3.5 py-2.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
+                  />
+                </div>
+              </div>
+
+              {adultErrorMsg && (
+                <p className="text-xs font-medium text-rose-600">{adultErrorMsg}</p>
+              )}
+              {adultSavedMsg && (
+                <p className="text-xs font-medium text-emerald-700">{adultSavedMsg}</p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                {adultSettings.hasAdultPassword ? (
+                  <button
+                    type="button"
+                    disabled={savingAdultSettings}
+                    onClick={() => void handleRemoveAdultPassword()}
+                    className="px-3.5 py-2 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 rounded-lg transition-colors"
+                  >
+                    Supprimer le code
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-slate-500">
+                    Les fichiers 18+ restent verrouillés tant qu’aucun code n’est défini.
+                  </span>
+                )}
+                <button
+                  type="submit"
+                  disabled={savingAdultSettings}
+                  className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 rounded-lg transition-colors"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>{savingAdultSettings ? 'Enregistrement...' : 'Enregistrer le code 18+'}</span>
                 </button>
               </div>
             </form>
@@ -1980,6 +2811,27 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             </div>
           </form>
         </div>
+      )}
+
+      {activeSeries && (
+        <SeriesModal
+          series={activeSeries}
+          progressMap={progressMap}
+          isFavorite={favoriteKeys.includes(activeSeries.key)}
+          onToggleFavorite={() => handleToggleFavoriteSeries(activeSeries.key)}
+          synopsis={seriesMeta[activeSeries.key]?.synopsis}
+          coverUrl={getFileInlineUrl(seriesMeta[activeSeries.key]?.coverFileId)}
+          initialCoverFileId={seriesMeta[activeSeries.key]?.coverFileId}
+          canEditMeta
+          availableImageFiles={availableImageFiles}
+          onSaveMeta={(meta) => handleSaveSeriesMeta(activeSeries.key, meta)}
+          onClose={() => setActiveSeriesKey(null)}
+          onSelectItem={(item) => {
+            setActiveSeriesKey(null);
+            const idx = filteredFiles.findIndex((x) => x.id === item.id);
+            if (idx !== -1) setPreviewIndex(idx);
+          }}
+        />
       )}
 
       {previewIndex !== null && (

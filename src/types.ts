@@ -20,6 +20,14 @@ export type PreviewKind =
 
 export type LockType = 'pin' | 'password';
 
+export type AdultVisibility = 'visible_locked' | 'hidden';
+
+export interface AdultSettingsSummary {
+  hasAdultPassword: boolean;
+  adultLockType: LockType;
+  adultVisibility: AdultVisibility;
+}
+
 export interface VaultFile {
   id: string;
   ownerUid: string;
@@ -32,6 +40,7 @@ export interface VaultFile {
   streamToken?: string;
   canPreviewInline: boolean;
   previewKind: PreviewKind;
+  isAdult?: boolean;
 }
 
 export interface ShareLink {
@@ -71,6 +80,8 @@ export interface SharedFileItem {
   mediaToken: string;
   canPreviewInline: boolean;
   previewKind: PreviewKind;
+  isAdult?: boolean;
+  isLockedAdult?: boolean;
 }
 
 export interface VaultProfile {
@@ -81,3 +92,68 @@ export interface VaultProfile {
   allowDownloads: boolean;
   antiCapture: boolean;
 }
+
+export interface SeriesMetaEntry {
+  coverFileId?: string;
+  synopsis?: string;
+}
+
+export type SeriesMetaMap = Record<string, SeriesMetaEntry>;
+
+export interface BrokenFileReport {
+  id: string;
+  ownerUid: string;
+  shareSlug: string;
+  shareTitle: string;
+  fileId: string;
+  fileName: string;
+  reason: string;
+  note?: string;
+  createdAt: string;
+  resolved: boolean;
+}
+
+export interface OwnerStatsSummary {
+  isAdmin: boolean;
+  totalFiles: number;
+  totalShares: number;
+  activeShares: number;
+  totalShareUnlocks: number;
+  openReportsCount: number;
+  shares: Array<{
+    id: string;
+    slug: string;
+    title: string;
+    accessCount: number;
+    lastAccessAt: string | null;
+    isActive: boolean;
+  }>;
+  reports: BrokenFileReport[];
+}
+
+export interface AdminStatsSummary {
+  totalVisits: number;
+  uniqueToday: number;
+  uniqueLast7Days: number;
+  uniqueLast30Days: number;
+  visitsToday: number;
+  dailySeries: Array<{
+    date: string;
+    visits: number;
+    unique: number;
+  }>;
+  totalCreators: number;
+  totalFiles: number;
+  totalShares: number;
+  totalShareUnlocks: number;
+  openReportsCount: number;
+  topShares: Array<{
+    slug: string;
+    title: string;
+    ownerName: string;
+    accessCount: number;
+    lastAccessAt: string | null;
+  }>;
+  recentReports: BrokenFileReport[];
+}
+

@@ -2,6 +2,9 @@ export interface ReadingProgressEntry {
   page?: number;
   totalPages?: number;
   scrollRatio?: number;
+  currentTime?: number;
+  duration?: number;
+  completed?: boolean;
   updatedAt: string;
 }
 
@@ -43,4 +46,41 @@ export function saveReadingProgress(
     // Ignore storage quota errors
   }
   return next;
+}
+
+export function isItemCompleted(entry: ReadingProgressEntry | null | undefined): boolean {
+  if (!entry) return false;
+  if (entry.completed) return true;
+  if (
+    typeof entry.duration === 'number' &&
+    entry.duration > 0 &&
+    typeof entry.currentTime === 'number' &&
+    entry.currentTime / entry.duration >= 0.95
+  ) {
+    return true;
+  }
+  if (
+    typeof entry.totalPages === 'number' &&
+    entry.totalPages > 1 &&
+    typeof entry.page === 'number' &&
+    entry.page >= entry.totalPages
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function hasInProgressState(entry: ReadingProgressEntry | null | undefined): boolean {
+  if (!entry || isItemCompleted(entry)) return false;
+  if (
+    typeof entry.currentTime === 'number' &&
+    entry.currentTime > 5 &&
+    (typeof entry.duration !== 'number' || entry.duration <= 0 || entry.currentTime / entry.duration < 0.95)
+  ) {
+    return true;
+  }
+  if (typeof entry.page === 'number' && entry.page > 1) {
+    return true;
+  }
+  return false;
 }

@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { ArrowRight, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import { extractShareSlug } from '../utils/format';
+import { PWAInstallButton } from './PWAInstallButton';
+import { ThemeToggle } from './ThemeToggle';
 
 interface AuthLandingProps {
   onSignIn: () => Promise<void>;
@@ -63,7 +65,9 @@ export const AuthLanding: React.FC<AuthLandingProps> = ({
             </a>
           </nav>
 
-          <div className="shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
+            <ThemeToggle />
             <button
               type="button"
               onClick={onSignIn}
