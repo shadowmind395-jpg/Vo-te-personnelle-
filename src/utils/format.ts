@@ -21,6 +21,7 @@ export function formatDate(iso: string | null | undefined): string {
 }
 
 const RELAY_STORAGE_KEY = 'voute_public_relay_url';
+export const DEFAULT_PUBLIC_RELAY_URL = 'https://vo-te-personnelle.vercel.app';
 
 function normalizeRelayBase(raw: string): string {
   const trimmed = raw.trim();
@@ -37,6 +38,9 @@ function normalizeRelayBase(raw: string): string {
       }
     }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    if (/^vo-te-personnelle-[a-z0-9]+-shadowmind\.vercel\.app$/i.test(parsed.hostname)) {
+      return DEFAULT_PUBLIC_RELAY_URL;
+    }
     return parsed.origin;
   } catch {
     return '';
@@ -58,11 +62,14 @@ export function setConfiguredRelayUrl(url: string): void {
 }
 
 export function getConfiguredRelayUrl(): string {
-  if (typeof window === 'undefined') return '';
+  if (typeof window === 'undefined') return DEFAULT_PUBLIC_RELAY_URL;
   try {
-    return normalizeRelayBase(window.localStorage.getItem(RELAY_STORAGE_KEY) || '');
+    return (
+      normalizeRelayBase(window.localStorage.getItem(RELAY_STORAGE_KEY) || '') ||
+      DEFAULT_PUBLIC_RELAY_URL
+    );
   } catch {
-    return '';
+    return DEFAULT_PUBLIC_RELAY_URL;
   }
 }
 

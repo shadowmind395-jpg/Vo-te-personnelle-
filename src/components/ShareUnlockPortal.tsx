@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -210,9 +210,13 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
     savePortalTheme(next);
   };
 
+  const autoUnlockSlugRef = useRef<string | null>(null);
+
   useEffect(() => {
     let active = true;
+    autoUnlockSlugRef.current = null;
     setLoadingInfo(true);
+    setInfo(null);
     setInfoError(null);
     setAccessToken(null);
     setAdultToken(null);
@@ -299,9 +303,7 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
     }
   };
 
-  const handleUnlock = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!secret.trim() || verifying) return;
+  const performVerify = async (secretToSend: string) => {
     setVerifyError(null);
     setVerifying(true);
 
@@ -309,12 +311,11 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
       const res = await fetch(`/api/share/${encodeURIComponent(slug)}/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ secret: secret.trim() }),
+        body: JSON.stringify({ secret: secretToSend }),
       });
       const data = await res.json();
       if (!res.ok) {
         setVerifyError(data.error || 'Code incorrect.');
-        setVerifying(false);
         return;
       }
 
@@ -326,6 +327,29 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
     } finally {
       setVerifying(false);
     }
+  };
+
+  useEffect(() => {
+    if (
+      !loadingInfo &&
+      info?.exists &&
+      info.isActive &&
+      !info.isExpired &&
+      info.lockType === 'none' &&
+      !accessToken &&
+      !verifying &&
+      !verifyError &&
+      autoUnlockSlugRef.current !== slug
+    ) {
+      autoUnlockSlugRef.current = slug;
+      void performVerify('');
+    }
+  }, [loadingInfo, info, accessToken, verifying, verifyError, slug]);
+
+  const handleUnlock = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!secret.trim() || verifying) return;
+    await performVerify(secret.trim());
   };
 
   const handleAdultUnlocked = async (newAdultToken: string) => {
@@ -590,8 +614,51 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
     );
   }
 
-  // Locked PIN / Password Entry Gate
+  // Open-access auto-entry or Locked PIN / Password Entry Gate
   if (!accessToken) {
+    if (info.lockType === 'none') {
+      return (
+        <div className={portalRootClass}>
+          <header className="mythos-portal-header border-b h-14 flex items-center">
+            <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-4">
+              {renderBrandWordmark(brandName)}
+              <button
+                type="button"
+                onClick={onExit}
+                className="inline-flex items-center gap-1.5 px-2.5 min-h-[40px] text-sm font-medium text-[var(--mp-muted)] hover:text-[var(--mp-text)]"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span>Retour</span>
+              </button>
+            </div>
+          </header>
+          <main className="flex-1 flex items-center justify-center p-6">
+            <div className="max-w-sm w-full bg-[var(--mp-surface)] border border-[var(--mp-border)] rounded-2xl p-8 text-center">
+              <div className="mb-3">{renderBrandWordmark(brandName)}</div>
+              {verifyError ? (
+                <>
+                  <p className="text-sm text-[#F3F4F6] bg-[#E63946]/15 border border-[#E63946]/40 rounded-lg px-3.5 py-2.5 mb-4">
+                    {verifyError}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void performVerify('')}
+                    className="w-full h-11 px-4 text-sm font-semibold text-white bg-[var(--mp-crimson)] hover:bg-[var(--mp-crimson-hover)] rounded-xl transition-colors"
+                  >
+                    Réessayer
+                  </button>
+                </>
+              ) : (
+                <p className="text-sm text-[var(--mp-muted)]">
+                  Ouverture du catalogue...
+                </p>
+              )}
+            </div>
+          </main>
+        </div>
+      );
+    }
+
     return (
       <div className={portalRootClass}>
         <header className="mythos-portal-header border-b h-14 flex items-center">
@@ -802,15 +869,30 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
                 <span className="hidden sm:inline">Fermer 18+</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={handleLockSession}
-              aria-label="Verrouiller"
-              className="inline-flex items-center gap-1.5 px-3 min-h-[38px] text-xs font-semibold text-[var(--mp-text)] bg-[var(--mp-surface)] hover:bg-[var(--mp-surface-hover)] border border-[var(--mp-border)] rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              <Lock className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Verrouiller</span>
-            </button>
+            {info.lockType === 'none' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  handleLockSession();
+                  onExit();
+                }}
+                aria-label="Quitter"
+                className="inline-flex items-center gap-1.5 px-3 min-h-[38px] text-xs font-semibold text-[var(--mp-text)] bg-[var(--mp-surface)] hover:bg-[var(--mp-surface-hover)] border border-[var(--mp-border)] rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Quitter</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleLockSession}
+                aria-label="Verrouiller"
+                className="inline-flex items-center gap-1.5 px-3 min-h-[38px] text-xs font-semibold text-[var(--mp-text)] bg-[var(--mp-surface)] hover:bg-[var(--mp-surface-hover)] border border-[var(--mp-border)] rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Verrouiller</span>
+              </button>
+            )}
           </div>
         </div>
       </header>

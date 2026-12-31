@@ -140,10 +140,31 @@ function VaultApp() {
         await signInWithGoogle();
       }
     } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
       const message =
         err instanceof Error ? err.message : 'Connexion annulée ou refusée.';
-      if (!message.includes('popup-closed-by-user')) {
-        setAuthError('La connexion Google n’a pas pu aboutir. Réessayez.');
+      if (code === 'auth/popup-closed-by-user' || message.includes('popup-closed-by-user')) {
+        return;
+      }
+      if (code === 'auth/unauthorized-domain' || message.includes('unauthorized-domain')) {
+        setAuthError(
+          `Domaine « ${window.location.hostname} » non autorisé dans Firebase. Ajoutez-le dans Firebase Console → Authentication → Settings → Authorized domains.`,
+        );
+      } else if (code === 'auth/popup-blocked' || message.includes('popup-blocked')) {
+        setAuthError(
+          'La fenêtre Google a été bloquée. Ouvrez ce lien directement dans Safari (hors aperçu d’application) et autorisez les pop-ups.',
+        );
+      } else if (code === 'auth/network-request-failed') {
+        setAuthError('Erreur réseau pendant la connexion Google. Réessayez.');
+      } else {
+        setAuthError(
+          code
+            ? `La connexion Google n’a pas pu aboutir (${code}). Réessayez.`
+            : 'La connexion Google n’a pas pu aboutir. Réessayez.',
+        );
       }
     } finally {
       setSigningIn(false);

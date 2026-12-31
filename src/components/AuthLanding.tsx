@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
-import { ArrowRight, KeyRound, Lock, ShieldCheck } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { ArrowRight, KeyRound, Lock, Play, ShieldCheck } from 'lucide-react';
 import { extractShareSlug } from '../utils/format';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ThemeToggle } from './ThemeToggle';
+import type { PublicCatalogSummary } from '../types';
 
 interface AuthLandingProps {
   onSignIn: () => Promise<void>;
@@ -20,6 +21,35 @@ export const AuthLanding: React.FC<AuthLandingProps> = ({
   const [shareInput, setShareInput] = useState('');
   const [shareInputError, setShareInputError] = useState<string | null>(null);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
+  const [publicBrandName, setPublicBrandName] = useState('MythosPanel');
+  const [publicCatalogs, setPublicCatalogs] = useState<PublicCatalogSummary[]>([]);
+  const [loadingCatalogs, setLoadingCatalogs] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/public/catalogs', { cache: 'no-store' })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return res.json();
+      })
+      .then((data) => {
+        if (!active || !data) return;
+        if (typeof data.brandName === 'string' && data.brandName.trim()) {
+          setPublicBrandName(data.brandName.trim());
+        }
+        if (Array.isArray(data.catalogs)) {
+          setPublicCatalogs(data.catalogs as PublicCatalogSummary[]);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoadingCatalogs(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleOpenShare = (e: React.FormEvent) => {
     e.preventDefault();
@@ -55,13 +85,13 @@ export const AuthLanding: React.FC<AuthLandingProps> = ({
               href="#partage"
               className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
             >
-              Liens uniques
+              Accès libre
             </a>
             <a
               href="#verrouillage"
               className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
             >
-              Protection PIN
+              Lien privé
             </a>
           </nav>
 
@@ -87,25 +117,70 @@ export const AuthLanding: React.FC<AuthLandingProps> = ({
             {/* Left Content Column */}
             <div className="lg:col-span-6 flex flex-col justify-center">
               <p className="text-xs font-medium text-blue-700 mb-3">
-                Plateforme privée d’animes &amp; webtoons · Accès éditeur réservé
+                {publicBrandName} · Animes, Webtoons &amp; Mangas
               </p>
 
               <h1 className="text-3xl sm:text-4xl lg:text-[2.75rem] font-bold tracking-tight text-slate-900 leading-[1.12] [text-wrap:balance]">
                 Regardez vos animes et webtoons en toute simplicité.
               </h1>
 
-              <p className="mt-5 text-base text-slate-600 leading-relaxed max-w-xl">
-                Aucun compte n’est requis pour les spectateurs : collez le lien
-                partagé et votre code d’accès ci-dessous. La création de compte
-                et la publication sont réservées aux éditeurs autorisés.
+              <p className="mt-4 text-base text-slate-600 leading-relaxed max-w-xl">
+                Accédez directement aux catalogues ouverts ci-dessous sans lien ni mot de passe (la section 18+ reste protégée), ou connectez-vous en tant qu’éditeur autorisé.
               </p>
 
-              <div className="mt-8 flex flex-wrap items-center gap-4">
+              {/* Direct Open-Access Catalogs (No Share Link Required) */}
+              {!loadingCatalogs && publicCatalogs.length > 0 && (
+                <div className="mt-7 space-y-2.5 max-w-xl">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                      Catalogues en accès libre ({publicCatalogs.length})
+                    </span>
+                    <span className="text-[11px] font-medium text-emerald-700">
+                      Sans lien · 18+ verrouillé
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {publicCatalogs.map((catalog) => (
+                      <button
+                        key={catalog.ownerUid}
+                        type="button"
+                        onClick={() => onOpenShareSlug(catalog.slug)}
+                        className="w-full p-3.5 bg-white hover:bg-slate-50 border border-slate-200 hover:border-blue-400 rounded-xl flex items-center justify-between gap-4 text-left transition-colors shadow-2xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-slate-900 truncate">
+                            {catalog.title}
+                          </div>
+                          <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-2 tabular-nums">
+                            {catalog.ownerName && catalog.ownerName !== catalog.title && (
+                              <>
+                                <span>Par {catalog.ownerName}</span>
+                                <span aria-hidden="true">·</span>
+                              </>
+                            )}
+                            <span>
+                              {catalog.fileCount} titre{catalog.fileCount > 1 ? 's' : ''}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-emerald-700 font-medium">Accès libre</span>
+                          </div>
+                        </div>
+                        <span className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg whitespace-nowrap shrink-0">
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          <span>Ouvrir</span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="mt-7 flex flex-wrap items-center gap-4">
                 <button
                   type="button"
                   onClick={onSignIn}
                   disabled={signingIn}
-                  className="inline-flex items-center justify-center gap-2.5 px-6 py-3 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex items-center justify-center gap-2.5 px-5 py-2.5 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
                   <ShieldCheck className="w-4 h-4" />
                   <span>
@@ -123,13 +198,13 @@ export const AuthLanding: React.FC<AuthLandingProps> = ({
               {/* Direct Visitor Link Entry */}
               <div
                 id="verrouillage"
-                className="mt-10 pt-8 border-t border-slate-200 max-w-lg"
+                className="mt-8 pt-7 border-t border-slate-200 max-w-lg"
               >
                 <label
                   htmlFor="visitor-link-input"
                   className="block text-xs font-medium text-slate-700 mb-2"
                 >
-                  Vous avez reçu un lien unique ou un code d’accès ?
+                  Vous avez reçu un lien unique ou un code d’accès privé ?
                 </label>
                 <form onSubmit={handleOpenShare} className="flex items-center gap-2">
                   <div className="relative flex-1">

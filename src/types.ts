@@ -24,6 +24,8 @@ export type PreviewKind =
 
 export type LockType = 'pin' | 'password';
 
+export type ShareLockType = LockType | 'none';
+
 export type AdultVisibility = 'visible_locked' | 'hidden';
 
 export interface AdultSettingsSummary {
@@ -59,7 +61,7 @@ export interface ShareLink {
   title: string;
   fileIds: string[];
   fileCount?: number;
-  lockType: LockType;
+  lockType: ShareLockType;
   isActive: boolean;
   expiresAt: string | null;
   accessCount: number;
@@ -72,10 +74,19 @@ export interface PublicShareInfo {
   brandName?: string;
   title: string;
   ownerName: string;
-  lockType: LockType;
+  lockType: ShareLockType;
   isActive: boolean;
   isExpired: boolean;
   fileCount: number;
+}
+
+export interface PublicCatalogSummary {
+  slug: string;
+  ownerUid: string;
+  title: string;
+  ownerName: string;
+  fileCount: number;
+  lockType: ShareLockType;
 }
 
 export interface SharedFileItem {

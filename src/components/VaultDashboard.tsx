@@ -37,6 +37,7 @@ import {
 import { updateVaultProfile } from '../firebase';
 import {
   categoryLabel,
+  DEFAULT_PUBLIC_RELAY_URL,
   formatBytes,
   formatDate,
   formatDuration,
@@ -193,11 +194,13 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   );
   const [togglingDownloads, setTogglingDownloads] = useState(false);
   const [togglingAntiCapture, setTogglingAntiCapture] = useState(false);
+  const [publicOpenAccessInput, setPublicOpenAccessInput] = useState<boolean>(true);
+  const [togglingPublicOpenAccess, setTogglingPublicOpenAccess] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileSavedMsg, setProfileSavedMsg] = useState<string | null>(null);
   const [isAdminAccount, setIsAdminAccount] = useState(false);
   const [brandNameInput, setBrandNameInput] = useState('MythosPanel');
-  const [publicRelayUrlInput, setPublicRelayUrlInput] = useState('');
+  const [publicRelayUrlInput, setPublicRelayUrlInput] = useState(DEFAULT_PUBLIC_RELAY_URL);
 
   // 18+ secondary lock settings
   const [adultSettings, setAdultSettings] = useState<AdultSettingsSummary>({
@@ -263,6 +266,9 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       if (typeof filesData.publicRelayUrl === 'string') {
         setPublicRelayUrlInput(filesData.publicRelayUrl);
         setConfiguredRelayUrl(filesData.publicRelayUrl);
+      }
+      if (typeof filesData.publicOpenAccess === 'boolean') {
+        setPublicOpenAccessInput(filesData.publicOpenAccess);
       }
       if (filesData.adultSettings) {
         const meta = filesData.adultSettings as AdultSettingsSummary;
@@ -950,6 +956,45 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     }
   };
 
+  const handleTogglePublicOpenAccess = async (nextEnabled: boolean) => {
+    if (nextEnabled === publicOpenAccessInput || togglingPublicOpenAccess) return;
+    const previous = publicOpenAccessInput;
+    setPublicOpenAccessInput(nextEnabled);
+    setTogglingPublicOpenAccess(true);
+    setProfileSavedMsg(null);
+    setErrorMsg(null);
+
+    try {
+      const token = await getIdToken();
+      const res = await fetch('/api/vault/settings', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          publicOpenAccess: nextEnabled,
+          ownerDisplayName: displayNameInput,
+          publicCatalogTitle: vaultNameInput,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error('Erreur serveur lors de la mise à jour.');
+      }
+      setProfileSavedMsg(
+        nextEnabled
+          ? 'Accès libre sur la page d’accueil activé (sans lien requis).'
+          : 'Accès libre sur la page d’accueil désactivé.',
+      );
+      setTimeout(() => setProfileSavedMsg(null), 3500);
+    } catch {
+      setPublicOpenAccessInput(previous);
+      setErrorMsg('Impossible de modifier l’accès libre sur l’accueil.');
+    } finally {
+      setTogglingPublicOpenAccess(false);
+    }
+  };
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingProfile(true);
@@ -966,6 +1011,9 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
           body: JSON.stringify({
             allowDownloads: allowDownloadsInput,
             antiCapture: antiCaptureInput,
+            publicOpenAccess: publicOpenAccessInput,
+            ownerDisplayName: displayNameInput.trim(),
+            publicCatalogTitle: vaultNameInput.trim(),
             ...(isAdminAccount && brandNameInput.trim().length >= 2
               ? { brandName: brandNameInput.trim() }
               : {}),
@@ -2786,9 +2834,25 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <KeyRound className="w-4 h-4" />
-                <span>Nouveau lien protégé</span>
+                <span>Nouveau lien</span>
               </button>
             </div>
+
+            {publicOpenAccessInput && (
+              <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-xs text-emerald-950 leading-relaxed">
+                  <strong>Accès libre sans lien activé :</strong> ce compte est accessible directement depuis la page d’accueil sans créer ni coller de lien (la section 18+ reste verrouillée).
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onOpenSharePreview(`direct-${user.uid}`)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Ouvrir mon catalogue</span>
+                </button>
+              </div>
+            )}
 
             {shares.length === 0 ? (
               <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
@@ -2842,7 +2906,11 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
                           <span>
                             Protection :{' '}
-                            {share.lockType === 'pin' ? 'Code PIN' : 'Mot de passe'}
+                            {share.lockType === 'none'
+                              ? 'Accès libre (18+ verrouillé)'
+                              : share.lockType === 'pin'
+                                ? 'Code PIN'
+                                : 'Mot de passe'}
                           </span>
                           <span aria-hidden="true">·</span>
                           <span>
@@ -3103,6 +3171,53 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                     }`}
                   >
                     Désactivé
+                  </button>
+                </div>
+              </div>
+
+              <div className="pt-1">
+                <div className="flex items-center justify-between gap-3 mb-1">
+                  <span className="block text-xs font-medium text-slate-700">
+                    Accès libre sur la page d’accueil (sans lien)
+                  </span>
+                  {publicOpenAccessInput && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenSharePreview(`direct-${user.uid}`)}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>Ouvrir mon catalogue</span>
+                    </button>
+                  )}
+                </div>
+                <p className="text-xs text-slate-500 mb-2">
+                  Permet d’accéder au catalogue de ce compte en un clic depuis la page d’accueil, sans lien ni mot de passe. Les fichiers marqués 18+ restent toujours verrouillés par votre second code.
+                </p>
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                  <button
+                    type="button"
+                    disabled={togglingPublicOpenAccess}
+                    onClick={() => void handleTogglePublicOpenAccess(true)}
+                    className={`py-2 px-3 text-xs font-medium rounded-md transition-colors ${
+                      publicOpenAccessInput
+                        ? 'bg-white text-emerald-700 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Activé (sans lien)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={togglingPublicOpenAccess}
+                    onClick={() => void handleTogglePublicOpenAccess(false)}
+                    className={`py-2 px-3 text-xs font-medium rounded-md transition-colors ${
+                      !publicOpenAccessInput
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Désactivé (lien requis)
                   </button>
                 </div>
               </div>
