@@ -1501,6 +1501,12 @@ function extractSeasonNumberFromTitle(title: string): number | null {
   return null;
 }
 
+interface FolderTags {
+  season: number | null;
+  version?: string;
+  section?: string;
+}
+
 async function fetchGoogleDriveFolderContents(folderId: string): Promise<{
   folderTitle: string | null;
   entries: Array<{ id: string; title: string; url: string }>;
@@ -1510,7 +1516,24 @@ async function fetchGoogleDriveFolderContents(folderId: string): Promise<{
   const entries: Array<{ id: string; title: string; url: string }> = [];
   let mainFolderTitle: string | null = null;
 
-  async function crawl(currFolderId: string, currentSeasonHint: number | null, depth: number) {
+  // Les noms des sous-dossiers (Saison, VF/VOSTFR, OAV, Films) deviennent des tags
+  function readFolderTags(title: string, inherited: FolderTags): FolderTags {
+    const version = title.match(/\b(vostfr|vf)\b/i)?.[1]?.toUpperCase();
+    const section = /\b(oav|ova)s?\b/i.test(title)
+      ? 'OAV'
+      : /\b(films?|movies?)$/i.test(title.trim())
+        ? 'Films'
+        : /\bsp[eé]cia(l|ux)\b/i.test(title)
+          ? 'Spéciaux'
+          : undefined;
+    return {
+      season: extractSeasonNumberFromTitle(title) ?? inherited.season,
+      version: version ?? inherited.version,
+      section: section ?? inherited.section,
+    };
+  }
+
+  async function crawl(currFolderId: string, inherited: FolderTags, depth: number) {
     if (depth > 3 || visitedFolders.has(currFolderId) || entries.length >= 200) return;
     visitedFolders.add(currFolderId);
 
@@ -1570,8 +1593,7 @@ async function fetchGoogleDriveFolderContents(folderId: string): Promise<{
       mainFolderTitle = folderTitle;
     }
 
-    const seasonFromFolder = folderTitle ? extractSeasonNumberFromTitle(folderTitle) : null;
-    const effectiveSeason = seasonFromFolder !== null ? seasonFromFolder : currentSeasonHint;
+    const tags = folderTitle ? readFolderTags(folderTitle, inherited) : inherited;
 
     // Extract files
     const fileRegex =
@@ -1587,9 +1609,12 @@ async function fetchGoogleDriveFolderContents(folderId: string): Promise<{
         .replace(/\s+/g, ' ')
         .trim();
 
-      if (effectiveSeason !== null && !/\bs(?:aison|eason)?\s*\d+\b/i.test(cleanedTitle)) {
-        cleanedTitle = `S${String(effectiveSeason).padStart(2, '0')} - ${cleanedTitle}`;
-      }
+      const prefix = [
+        tags.season !== null && !/\bs(?:aison|eason)?\s*\d+/i.test(cleanedTitle) && `[Saison ${tags.season}]`,
+        tags.version && !/(^|[^a-z])(vostfr|vf)(?![a-z])/i.test(cleanedTitle) && `[${tags.version}]`,
+        tags.section && `[${tags.section}]`,
+      ].filter(Boolean).join(' ');
+      if (prefix) cleanedTitle = `${prefix} ${cleanedTitle}`;
 
       entries.push({
         id: fileId,
@@ -1609,12 +1634,11 @@ async function fetchGoogleDriveFolderContents(folderId: string): Promise<{
         .trim();
       if (!subFolderId || visitedFolders.has(subFolderId)) continue;
 
-      const subSeason = extractSeasonNumberFromTitle(subFolderTitle) ?? effectiveSeason;
-      await crawl(subFolderId, subSeason, depth + 1);
+      await crawl(subFolderId, readFolderTags(subFolderTitle, tags), depth + 1);
     }
   }
 
-  await crawl(folderId, null, 0);
+  await crawl(folderId, { season: null }, 0);
 
   entries.sort((a, b) =>
     a.title.localeCompare(b.title, 'fr', { numeric: true, sensitivity: 'base' }),

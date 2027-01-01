@@ -173,7 +173,7 @@ function pickBetterDisplayTitle(current: string, candidate: string): string {
  * - "Omniscient Reader Chapitre 12.cbz"
  * - "Berserk Tome 3.pdf"
  */
-export function parseSeriesInfo(originalName: string, folder: string): ParsedSeriesInfo {
+function parseNameCore(originalName: string, folder: string): ParsedSeriesInfo {
   const withoutExt = stripExtension(originalName);
   const cleanFolder = folder && folder !== 'Général' ? folder.trim() : '';
 
@@ -396,6 +396,62 @@ export function parseSeriesInfo(originalName: string, folder: string): ParsedSer
   };
 }
 
+export interface EpisodeSlot {
+  season: number | null;
+  version: 'VF' | 'VOSTFR' | null;
+  section: 'OAV' | 'Films' | 'Spéciaux' | null;
+  rest: string;
+}
+
+/** Lit la saison, la version et la section d'un nom (tags [..] ajoutés à l'import, ou nom classique). */
+export function parseSlot(name: string): EpisodeSlot {
+  const season = name.match(/\[Saison (\d{1,2})\]/i) || name.match(/^S(\d{1,2})(?=\s*-|E\d)/i);
+  const version = name.match(/(?:^|[^a-z])(vostfr|vf)(?![a-z])/i)?.[1]?.toUpperCase();
+  const section = name.match(/\[(OAV|Films|Spéciaux)\]/i)?.[1];
+  const rest = name
+    .replace(/\[(?:Saison \d{1,2}|VF|VOSTFR|OAV|Films|Spéciaux)\]\s*/gi, '')
+    .replace(/^S\d{1,2}\s*-\s*/i, '');
+  return {
+    season: season ? parseInt(season[1], 10) : null,
+    version: (version as EpisodeSlot['version']) || null,
+    section: (section as EpisodeSlot['section']) || null,
+    rest,
+  };
+}
+
+export function parseSeriesInfo(originalName: string, folder: string): ParsedSeriesInfo {
+  const slot = parseSlot(originalName);
+  let info = parseNameCore(slot.rest, folder);
+
+  // Fichiers nommés seulement "01.mp4" ou "01 VF.mp4"
+  const bare = slot.rest.match(/^\s*(\d{1,4})\s*(?:vostfr|vf)?\s*(?:\.[a-z0-9]{2,4})?\s*$/i);
+  if (bare) {
+    const n = parseInt(bare[1], 10);
+    const title = folder && folder !== 'Général' ? folder : 'Épisodes';
+    info = {
+      seriesKey: normalizeKey(title),
+      seriesTitle: title,
+      seasonNumber: null,
+      episodeNumber: n,
+      episodeLabel: `Ép. ${n}`,
+      hasExplicitEpisode: true,
+    };
+  }
+
+  const season = slot.season ?? info.seasonNumber;
+  if (season !== null && info.episodeNumber !== null && /^Ép\. \d+$/.test(info.episodeLabel || '')) {
+    info.episodeLabel = `S${String(season).padStart(2, '0')}E${String(info.episodeNumber).padStart(2, '0')}`;
+  }
+  return { ...info, seasonNumber: season };
+}
+
+function trackRank(name: string): number {
+  const { section, version } = parseSlot(name);
+  const s = section ? ['OAV', 'Films', 'Spéciaux'].indexOf(section) + 1 : 0;
+  const v = version === 'VOSTFR' ? 1 : version === 'VF' ? 2 : 0;
+  return s * 10 + v;
+}
+
 function buildGroupId(item: SeriesCapableItem, parsed: ParsedSeriesInfo): string {
   const adultScope = item.isAdult ? '18+' : 'std';
   if (item.sourceGroupKey) {
@@ -536,6 +592,10 @@ export function compareEpisodes(
   const pa = extractSortNumber(a, baseSeriesKey);
   const pb = extractSortNumber(b, baseSeriesKey);
 
+  // Une version (VF, VOSTFR) ou une section (OAV, Films) reste d'un seul bloc
+  const track = trackRank(a.originalName) - trackRank(b.originalName);
+  if (track !== 0) return track;
+
   if (pa.season !== null || pb.season !== null) {
     const sa = pa.season ?? 1;
     const sb = pb.season ?? 1;
@@ -607,8 +667,10 @@ export function findAdjacentEpisode<T extends SeriesCapableItem>(
     }
   }
 
+  // "Suivant" reste dans la même version et la même section
+  const currentTrack = trackRank(currentItem.originalName);
   const sameSeries = foundGroup
-    ? [...foundGroup.items].sort((a, b) =>
+    ? foundGroup.items.filter((i) => trackRank(i.originalName) === currentTrack).sort((a, b) =>
         compareEpisodes(a, b, foundGroup!.seriesKey),
       )
     : [];

@@ -15,7 +15,7 @@ import {
   isItemCompleted,
   ReadingProgressEntry,
 } from '../utils/readingProgress';
-import { parseSeriesInfo, SeriesCapableItem, SeriesGroup } from '../utils/series';
+import { parseSeriesInfo, parseSlot, SeriesCapableItem, SeriesGroup } from '../utils/series';
 import type { FileSourceType } from '../types';
 
 interface SeriesModalProps<T extends SeriesCapableItem & { size: number; sourceType?: FileSourceType }> {
@@ -49,6 +49,11 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
   onSaveMeta,
   mythosDark = false,
 }: SeriesModalProps<T>) {
+  const versions: string[] = Array.from(
+    new Set(series.items.map((it) => parseSlot(it.originalName).version || 'Autre')),
+  );
+  const [pickedVersion, setPickedVersion] = useState('');
+  const activeVersion = versions.includes(pickedVersion) ? pickedVersion : versions[0];
   const [editingMeta, setEditingMeta] = useState(false);
   const [coverDraft, setCoverDraft] = useState(initialCoverFileId || '');
   const [synopsisDraft, setSynopsisDraft] = useState(synopsis || '');
@@ -360,6 +365,24 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
           </div>
         )}
 
+        {versions.length > 1 && (
+          <div className="px-5 py-2 flex gap-2 shrink-0">
+            {versions.map((v) => (
+              <button
+                key={v}
+                type="button"
+                onClick={() => setPickedVersion(v)}
+                aria-pressed={v === activeVersion}
+                className={`px-4 py-2 text-xs font-semibold rounded-lg ${
+                  v === activeVersion ? 'bg-blue-600 text-white' : 'bg-slate-500/15'
+                }`}
+              >
+                {v}
+              </button>
+            ))}
+          </div>
+        )}
+
         {/* Episode List */}
         <div
           className={`flex-1 overflow-y-auto divide-y ${
@@ -367,23 +390,23 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
           }`}
         >
           {(() => {
-            const parsedList = series.items.map((ep) => ({
-              ep,
-              parsed: parseSeriesInfo(ep.originalName, ep.folder),
-            }));
+            const parsedList = series.items
+              .filter((ep) => (parseSlot(ep.originalName).version || 'Autre') === activeVersion)
+              .map((ep) => ({
+                ep,
+                parsed: parseSeriesInfo(ep.originalName, ep.folder),
+                section: parseSlot(ep.originalName).section,
+              }));
             const seasonSet = new Set(
               parsedList.map(({ parsed }) => parsed.seasonNumber).filter((s): s is number => s !== null),
             );
-            const hasMultipleSeasons = seasonSet.size > 1;
-            let lastShownSeason: number | null = null;
+            const hasHeaders = seasonSet.size > 1 || parsedList.some((x) => x.section);
+            let lastHeader = '';
 
-            return parsedList.map(({ ep, parsed }, idx) => {
-              const effectiveSeason = hasMultipleSeasons ? (parsed.seasonNumber ?? 1) : null;
-              const showSeasonHeader =
-                hasMultipleSeasons && effectiveSeason !== null && effectiveSeason !== lastShownSeason;
-              if (showSeasonHeader) {
-                lastShownSeason = effectiveSeason;
-              }
+            return parsedList.map(({ ep, parsed, section }, idx) => {
+              const header = hasHeaders ? section || `Saison ${parsed.seasonNumber ?? 1}` : '';
+              const showHeader = header !== '' && header !== lastHeader;
+              if (showHeader) lastHeader = header;
 
               const prog = progressMap[ep.id];
               const completed = isItemCompleted(prog);
@@ -398,7 +421,7 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
 
               return (
                 <React.Fragment key={ep.id}>
-                  {showSeasonHeader && effectiveSeason !== null && (
+                  {showHeader && (
                     <div
                       className={`sticky top-0 z-10 px-5 py-2 backdrop-blur-xs border-y text-[11px] font-semibold ${
                         mythosDark
@@ -406,7 +429,7 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
                           : 'bg-slate-100/95 border-slate-200 text-slate-700'
                       }`}
                     >
-                      Saison {effectiveSeason}
+                      {header}
                     </div>
                   )}
                   <button
