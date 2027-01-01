@@ -58,12 +58,99 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ReadingProgress": {
+      "title": "ReadingProgress",
+      "description": "Cross-device playback or reading position for a single media file belonging to the verified owner.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileId": {
+          "type": "string",
+          "description": "Identifier of the media file or chapter.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "page": {
+          "type": "number",
+          "description": "Current page number for PDF/CBZ readers."
+        },
+        "totalPages": {
+          "type": "number",
+          "description": "Total pages for PDF/CBZ readers."
+        },
+        "scrollRatio": {
+          "type": "number",
+          "description": "Normalized scroll ratio between 0 and 1."
+        },
+        "currentTime": {
+          "type": "number",
+          "description": "Current playback time in seconds for video/audio."
+        },
+        "duration": {
+          "type": "number",
+          "description": "Total duration in seconds for video/audio."
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "Whether the item has been completed."
+        },
+        "updatedAtMs": {
+          "type": "number",
+          "description": "Client timestamp in milliseconds used for conflict resolution."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": ["ownerUid", "fileId", "updatedAtMs", "updatedAt"]
+    },
+    "UserFavorites": {
+      "title": "UserFavorites",
+      "description": "Synced list of favorite series keys for the authenticated owner.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "keys": {
+          "type": "array",
+          "description": "List of favorite series keys (max 200)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": ["ownerUid", "keys", "updatedAt"]
     }
   },
   "firestore": {
     "/vaultProfiles/{userId}": {
       "schema": { "$ref": "#/entities/VaultProfile" },
       "description": "Per-user personal cloud profile document strictly accessible only by its verified owner."
+    },
+    "/vaultProfiles/{userId}/readingProgress/{fileId}": {
+      "schema": { "$ref": "#/entities/ReadingProgress" },
+      "description": "Per-file reading and playback progress synced across devices for the verified owner."
+    },
+    "/vaultProfiles/{userId}/preferences/favorites": {
+      "schema": { "$ref": "#/entities/UserFavorites" },
+      "description": "Favorite series keys synced across devices for the verified owner."
     }
   }
 }

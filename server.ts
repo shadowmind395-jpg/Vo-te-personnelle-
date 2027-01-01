@@ -349,10 +349,10 @@ function getUploadStorageTarget(): {
 
 const S3_DIRECT_REDIRECT =
   !/^(false|0|no|off)$/i.test((process.env.S3_DIRECT_REDIRECT || 'true').trim());
-// Disabled by default because fetch()-based readers (CBZ/ZIP, PDF.js, Office, HTML, TXT, EPUB)
-// require CORS rules on the Backblaze B2 / Cloudflare R2 bucket to follow a cross-origin 302 redirect.
+// Enabled by default so CBZ/ZIP, PDF, Office, HTML, TXT, and EPUB redirect straight to B2 (0 MB Render)
+// once bucket CORS is active. Readers transparently fall back to ?proxy=1 if CORS is not yet enabled.
 const S3_REDIRECT_FETCH_ASSETS =
-  /^(true|1|yes|on)$/i.test((process.env.S3_REDIRECT_FETCH_ASSETS || 'false').trim());
+  !/^(false|0|no|off)$/i.test((process.env.S3_REDIRECT_FETCH_ASSETS || 'true').trim());
 const RAW_SIGNED_TTL = Number(process.env.S3_SIGNED_URL_TTL_SECONDS || 1800);
 const S3_SIGNED_URL_TTL_SECONDS =
   Number.isFinite(RAW_SIGNED_TTL) && RAW_SIGNED_TTL > 0
@@ -1354,17 +1354,32 @@ function getPreviewKind(originalName: string, mimeType: string): PreviewKind {
 }
 
 function getFilePreviewKind(file: StoredFileRecord): PreviewKind {
-  if (file.previewKindOverride) return file.previewKindOverride;
   if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
     if (extractGoogleDriveFolderId(file.externalEmbedUrl || file.externalUrl || '')) {
       return 'embed';
     }
+    if (file.sourceType === 'gdrive') {
+      const isDriveFile = Boolean(
+        extractGoogleDriveFileId(file.externalUrl || '') ||
+          extractGoogleDriveFileId(file.externalEmbedUrl || '') ||
+          extractGoogleDriveFileId(file.externalDownloadUrl || ''),
+      );
+      if (
+        isDriveFile &&
+        (/\.(cbz|zip)$/i.test(file.originalName) ||
+          file.mimeType === 'application/vnd.comicbook+zip')
+      ) {
+        return 'cbz';
+      }
+    }
+    if (file.previewKindOverride) return file.previewKindOverride;
     const guessed = getPreviewKind(file.originalName, file.mimeType);
     if (guessed === 'image' || guessed === 'video' || guessed === 'audio' || guessed === 'embed') {
       return guessed;
     }
     return 'embed';
   }
+  if (file.previewKindOverride) return file.previewKindOverride;
   return getPreviewKind(file.originalName, file.mimeType);
 }
 
@@ -1499,6 +1514,231 @@ function extractSeasonNumberFromTitle(title: string): number | null {
     return Number.isFinite(s) && s > 0 && s < 50 ? s : null;
   }
   return null;
+}
+
+function extractGoogleDriveFileId(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (extractGoogleDriveFolderId(trimmed)) return null;
+  const match =
+    trimmed.match(/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]{10,120})/i) ||
+    trimmed.match(/drive\.google\.com\/d\/([A-Za-z0-9_-]{10,120})/i) ||
+    trimmed.match(/drive\.google\.com\/(?:open|uc)\?[^#]*\bid=([A-Za-z0-9_-]{10,120})/i) ||
+    trimmed.match(/drive\.usercontent\.google\.com\/download\?[^#]*\bid=([A-Za-z0-9_-]{10,120})/i);
+  return match?.[1] || null;
+}
+
+function isAllowedGoogleDownloadHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === 'drive.google.com' ||
+    host === 'drive.usercontent.google.com' ||
+    host === 'docs.google.com' ||
+    host.endsWith('.googleusercontent.com')
+  );
+}
+
+async function fetchGoogleDriveDownloadWithConfirm(
+  driveId: string,
+  rangeHeader?: string,
+): Promise<globalThis.Response> {
+  const initialUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(driveId)}&export=download&confirm=t`;
+  const headers: Record<string, string> = {
+    'User-Agent': 'Mozilla/5.0 (compatible; VouteMediaProxy/1.0)',
+  };
+  if (rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader.trim())) {
+    headers.Range = rangeHeader.trim();
+  }
+
+  let currentUrl = initialUrl;
+  let lastRes: globalThis.Response | null = null;
+  let triedConfirmHtml = false;
+
+  for (let hop = 0; hop < 6; hop++) {
+    const parsed = new URL(currentUrl);
+    if (parsed.protocol !== 'https:' || !isAllowedGoogleDownloadHost(parsed.hostname)) {
+      throw new Error('Redirection Google Drive non autorisée.');
+    }
+    const res = await fetch(currentUrl, {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+    });
+    lastRes = res;
+
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) break;
+      currentUrl = new URL(loc, currentUrl).toString();
+      continue;
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.ok && contentType.includes('text/html') && !triedConfirmHtml) {
+      triedConfirmHtml = true;
+      const html = await res.text();
+      const actionMatch = html.match(/<form[^>]+action="([^"]+)"/i);
+      const confirmMatch = html.match(/name="confirm"\s+value="([^"]+)"/i);
+      const uuidMatch = html.match(/name="uuid"\s+value="([^"]+)"/i);
+      if (actionMatch?.[1]) {
+        const nextUrl = new URL(decodeBasicHtmlEntities(actionMatch[1]), currentUrl);
+        nextUrl.searchParams.set('id', driveId);
+        nextUrl.searchParams.set('export', 'download');
+        nextUrl.searchParams.set('confirm', confirmMatch?.[1] || 't');
+        if (uuidMatch?.[1]) nextUrl.searchParams.set('uuid', uuidMatch[1]);
+        currentUrl = nextUrl.toString();
+        continue;
+      }
+      throw new Error(
+        'La source distante exige une confirmation ou n’autorise pas la lecture directe.',
+      );
+    }
+
+    return res;
+  }
+
+  if (lastRes) return lastRes;
+  throw new Error('Impossible de contacter la source distante.');
+}
+
+async function proxyGoogleDriveFileStream(
+  req: Request,
+  res: Response,
+  file: StoredFileRecord,
+  forceDownload: boolean,
+): Promise<void> {
+  const driveId =
+    extractGoogleDriveFileId(file.externalUrl || '') ||
+    extractGoogleDriveFileId(file.externalDownloadUrl || '') ||
+    extractGoogleDriveFileId(file.externalEmbedUrl || '');
+  if (!driveId) {
+    res.status(400).json({ error: 'Identifiant de fichier introuvable.' });
+    return;
+  }
+
+  let upstream: globalThis.Response;
+  try {
+    upstream = await fetchGoogleDriveDownloadWithConfirm(
+      driveId,
+      typeof req.headers.range === 'string' ? req.headers.range : undefined,
+    );
+  } catch (err) {
+    res.status(502).json({
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Impossible de lire ce fichier depuis la source distante.',
+    });
+    return;
+  }
+
+  if (!upstream.ok && upstream.status !== 206) {
+    res.status(upstream.status === 404 ? 404 : 502).json({
+      error:
+        upstream.status === 404
+          ? 'Fichier introuvable sur la source distante.'
+          : `Source distante indisponible (HTTP ${upstream.status}).`,
+    });
+    return;
+  }
+
+  const upstreamType = (upstream.headers.get('content-type') || '').toLowerCase();
+  if (upstreamType.includes('text/html')) {
+    res.status(502).json({
+      error:
+        'Lecture directe indisponible pour ce fichier. Utilisez le bouton Télécharger.',
+    });
+    return;
+  }
+
+  const contentType =
+    upstreamType && upstreamType !== 'application/octet-stream'
+      ? upstreamType
+      : file.mimeType || 'application/octet-stream';
+  const contentLength = upstream.headers.get('content-length');
+  const contentRange = upstream.headers.get('content-range');
+  const acceptRanges = upstream.headers.get('accept-ranges') || 'bytes';
+  const safeName = sanitizeFileName(file.originalName);
+
+  res.status(upstream.status === 206 ? 206 : 200);
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Accept-Ranges', acceptRanges);
+  if (contentLength) res.setHeader('Content-Length', contentLength);
+  if (contentRange) res.setHeader('Content-Range', contentRange);
+  const driveCacheSeconds = file.isAdult ? 120 : upstream.status === 206 ? 3600 : 86400;
+  res.setHeader('Cache-Control', `private, max-age=${driveCacheSeconds}`);
+  res.setHeader(
+    'Content-Disposition',
+    `${forceDownload ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+  );
+
+  if (!upstream.body) {
+    res.end();
+    return;
+  }
+  const nodeStream = Readable.fromWeb(upstream.body as never);
+  nodeStream.on('error', () => {
+    if (!res.headersSent) res.status(502).end();
+    else res.destroy();
+  });
+  req.on('close', () => {
+    nodeStream.destroy();
+  });
+  nodeStream.pipe(res);
+}
+
+function getExternalDedupKey(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  const folderId = extractGoogleDriveFolderId(trimmed);
+  if (folderId) return `gdrive-folder:${folderId}`;
+  const driveFileId = extractGoogleDriveFileId(trimmed);
+  if (driveFileId) return `gdrive-file:${driveFileId}`;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    parsed.hash = '';
+    const norm = parsed.toString().replace(/\/+$/, '').toLowerCase();
+    return `url:${norm}`;
+  } catch {
+    return null;
+  }
+}
+
+function buildOwnerExternalDedupSet(ownerUid: string): Set<string> {
+  const keys = new Set<string>();
+  for (const f of store.files) {
+    if (f.ownerUid !== ownerUid) continue;
+    if (f.sourceType !== 'gdrive' && f.sourceType !== 'external') continue;
+    const k1 = f.externalUrl ? getExternalDedupKey(f.externalUrl) : null;
+    const k2 = f.externalEmbedUrl ? getExternalDedupKey(f.externalEmbedUrl) : null;
+    if (k1) keys.add(k1);
+    if (k2) keys.add(k2);
+  }
+  return keys;
+}
+
+function serializeOwnerFile(f: StoredFileRecord, uid: string, nowMs: number) {
+  return {
+    id: f.id,
+    ownerUid: f.ownerUid,
+    originalName: f.originalName,
+    mimeType: f.mimeType,
+    size: f.size,
+    category: f.category,
+    folder: f.folder,
+    createdAt: f.createdAt,
+    isAdult: Boolean(f.isAdult),
+    ...normalizeExternalFields(f),
+    canPreviewInline: getFileCanPreviewInline(f),
+    previewKind: getFilePreviewKind(f),
+    streamToken: signToken({
+      kind: 'owner_stream',
+      uid,
+      fileId: f.id,
+      exp: nowMs + 60 * 60 * 1000,
+    }),
+  };
 }
 
 interface FolderTags {
@@ -3244,6 +3484,10 @@ async function startServer() {
       return;
     }
 
+    await syncStoreFromS3(true);
+    const existingKeys = buildOwnerExternalDedupSet(uid);
+    let skippedDuplicates = 0;
+
     const folder = sanitizeFolderName(req.body?.folder);
     const isAdultFlag = req.body?.isAdult === true;
     const nowMs = Date.now();
@@ -3277,6 +3521,12 @@ async function startServer() {
               if (created.length >= 250) break;
               const parsedEntry = parseExternalMediaUrl(entry.url, rawKind, entry.title);
               if (!parsedEntry) continue;
+              const dedupKey = getExternalDedupKey(parsedEntry.externalUrl);
+              if (dedupKey && existingKeys.has(dedupKey)) {
+                skippedDuplicates += 1;
+                continue;
+              }
+              if (dedupKey) existingKeys.add(dedupKey);
               created.push({
                 id: crypto.randomUUID(),
                 ownerUid: uid,
@@ -3308,6 +3558,12 @@ async function startServer() {
             rawTitle || folderTitle || undefined,
           );
           if (fallbackFolderParsed) {
+            const dedupKey = getExternalDedupKey(fallbackFolderParsed.externalUrl);
+            if (dedupKey && existingKeys.has(dedupKey)) {
+              skippedDuplicates += 1;
+              continue;
+            }
+            if (dedupKey) existingKeys.add(dedupKey);
             created.push({
               id: crypto.randomUUID(),
               ownerUid: uid,
@@ -3331,6 +3587,12 @@ async function startServer() {
         } catch (err) {
           const fallbackFolderParsed = parseExternalMediaUrl(rawUrl, rawKind, rawTitle);
           if (fallbackFolderParsed) {
+            const dedupKey = getExternalDedupKey(fallbackFolderParsed.externalUrl);
+            if (dedupKey && existingKeys.has(dedupKey)) {
+              skippedDuplicates += 1;
+              continue;
+            }
+            if (dedupKey) existingKeys.add(dedupKey);
             created.push({
               id: crypto.randomUUID(),
               ownerUid: uid,
@@ -3366,6 +3628,13 @@ async function startServer() {
         continue;
       }
 
+      const dedupKey = getExternalDedupKey(parsed.externalUrl);
+      if (dedupKey && existingKeys.has(dedupKey)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      if (dedupKey) existingKeys.add(dedupKey);
+
       const originalName = sanitizeFileName(rawTitle || parsed.defaultTitle);
       created.push({
         id: crypto.randomUUID(),
@@ -3387,13 +3656,22 @@ async function startServer() {
     }
 
     if (created.length === 0) {
+      if (skippedDuplicates > 0) {
+        res.status(200).json({
+          skippedCount: errors.length,
+          skippedDuplicates,
+          message: `Tous les fichiers (${skippedDuplicates}) sont déjà présents dans votre voûte.`,
+          storage: computeSharedStorageSummary(),
+          files: [],
+        });
+        return;
+      }
       res.status(400).json({
         error: errors[0] || 'Aucun lien valide reconnu (utilisez un lien https:// ou Google Drive).',
       });
       return;
     }
 
-    await syncStoreFromS3(true);
     store.files.push(...created);
     try {
       await persistStore();
@@ -3408,27 +3686,318 @@ async function startServer() {
 
     res.status(201).json({
       skippedCount: errors.length,
+      skippedDuplicates,
       storage: computeSharedStorageSummary(),
-      files: created.map((f) => ({
-        id: f.id,
-        ownerUid: f.ownerUid,
+      files: created.map((f) => serializeOwnerFile(f, uid, nowMs)),
+    });
+  });
+
+  app.post('/api/vault/external/refresh', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid!;
+    const rawGroupKey =
+      typeof req.body?.sourceGroupKey === 'string' ? req.body.sourceGroupKey.trim() : '';
+    const match = rawGroupKey.match(/^gdrive-folder-([A-Za-z0-9_-]{8,120})$/);
+    if (!match?.[1]) {
+      res.status(400).json({ error: 'Identifiant de dossier Google Drive invalide.' });
+      return;
+    }
+    const driveFolderId = match[1];
+
+    await syncStoreFromS3(true);
+    const groupItems = store.files.filter(
+      (f) => f.ownerUid === uid && f.sourceGroupKey === rawGroupKey,
+    );
+    if (groupItems.length === 0) {
+      res.status(404).json({ error: 'Dossier Google Drive introuvable dans votre voûte.' });
+      return;
+    }
+
+    const template = groupItems[0];
+    const existingKeys = buildOwnerExternalDedupSet(uid);
+
+    let folderTitle: string | null = null;
+    let entries: Array<{ id: string; title: string; url: string }> = [];
+    try {
+      const fetched = await fetchGoogleDriveFolderContents(driveFolderId);
+      folderTitle = fetched.folderTitle;
+      entries = fetched.entries;
+    } catch (err) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Impossible de relire ce dossier Google Drive pour le moment.',
+      });
+      return;
+    }
+
+    const targetFolder = template.folder || sanitizeFolderName(folderTitle || 'Général');
+    const sourceGroupTitle = template.sourceGroupTitle || (folderTitle ? sanitizeFolderName(folderTitle) : undefined);
+    const isAdultFlag = Boolean(template.isAdult);
+    const nowMs = Date.now();
+    const created: StoredFileRecord[] = [];
+    let skippedDuplicates = 0;
+
+    for (const entry of entries) {
+      if (created.length >= 200) break;
+      const parsedEntry = parseExternalMediaUrl(entry.url, 'auto', entry.title);
+      if (!parsedEntry) continue;
+      const dedupKey = getExternalDedupKey(parsedEntry.externalUrl);
+      if (dedupKey && existingKeys.has(dedupKey)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      if (dedupKey) existingKeys.add(dedupKey);
+      created.push({
+        id: crypto.randomUUID(),
+        ownerUid: uid,
+        originalName: sanitizeFileName(entry.title || parsedEntry.defaultTitle),
+        mimeType: parsedEntry.mimeType,
+        size: 0,
+        category: parsedEntry.category,
+        folder: targetFolder,
+        blobName: '',
+        createdAt: new Date(nowMs + created.length).toISOString(),
+        isAdult: isAdultFlag,
+        sourceType: parsedEntry.sourceType,
+        externalUrl: parsedEntry.externalUrl,
+        externalEmbedUrl: parsedEntry.externalEmbedUrl,
+        ...(parsedEntry.externalDownloadUrl
+          ? { externalDownloadUrl: parsedEntry.externalDownloadUrl }
+          : {}),
+        previewKindOverride: parsedEntry.previewKind,
+        sourceGroupKey: rawGroupKey,
+        ...(sourceGroupTitle ? { sourceGroupTitle } : {}),
+      });
+    }
+
+    if (created.length > 0) {
+      store.files.push(...created);
+      try {
+        await persistStore();
+      } catch (err) {
+        for (const r of created) {
+          const idx = store.files.findIndex((f) => f.id === r.id);
+          if (idx !== -1) store.files.splice(idx, 1);
+        }
+        res.status(502).json({ error: getFriendlyS3WriteError(err) });
+        return;
+      }
+    }
+
+    res.json({
+      added: created.length,
+      skippedDuplicates,
+      totalInFolder: entries.length,
+      storage: computeSharedStorageSummary(),
+      files: created.map((f) => serializeOwnerFile(f, uid, nowMs)),
+    });
+  });
+
+  app.get('/api/vault/backup', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    await syncStoreFromS3(true);
+    const uid = req.authUid!;
+    const ownerSettings = store.ownerSettings?.[uid];
+    const ownerFiles = store.files.filter((f) => f.ownerUid === uid);
+    const externalFiles = ownerFiles
+      .filter((f) => f.sourceType === 'gdrive' || f.sourceType === 'external')
+      .map((f) => ({
         originalName: f.originalName,
         mimeType: f.mimeType,
-        size: f.size,
         category: f.category,
         folder: f.folder,
         createdAt: f.createdAt,
         isAdult: Boolean(f.isAdult),
-        ...normalizeExternalFields(f),
-        canPreviewInline: getFileCanPreviewInline(f),
-        previewKind: getFilePreviewKind(f),
-        streamToken: signToken({
-          kind: 'owner_stream',
-          uid,
-          fileId: f.id,
-          exp: nowMs + 60 * 60 * 1000,
-        }),
-      })),
+        sourceType: f.sourceType,
+        externalUrl: f.externalUrl,
+        externalEmbedUrl: f.externalEmbedUrl,
+        ...(f.externalDownloadUrl ? { externalDownloadUrl: f.externalDownloadUrl } : {}),
+        ...(f.previewKindOverride ? { previewKindOverride: f.previewKindOverride } : {}),
+        ...(f.sourceGroupKey ? { sourceGroupKey: f.sourceGroupKey } : {}),
+        ...(f.sourceGroupTitle ? { sourceGroupTitle: f.sourceGroupTitle } : {}),
+      }));
+    const uploadedFileCount = ownerFiles.length - externalFiles.length;
+
+    const payload = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      uploadedFileCount,
+      settings: {
+        allowDownloads: isDownloadsAllowed(uid),
+        antiCapture: isAntiCaptureEnabled(uid),
+        publicOpenAccess: isPublicOpenAccessEnabled(uid),
+        ownerDisplayName: ownerSettings?.ownerDisplayName || undefined,
+        publicCatalogTitle: ownerSettings?.publicCatalogTitle || undefined,
+        adultVisibility: ownerSettings?.adultVisibility || 'visible_locked',
+      },
+      seriesMeta: getOwnerSeriesMeta(uid),
+      externalFiles,
+    };
+
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="voute-sauvegarde-${dateStamp}.json"`,
+    );
+    res.json(payload);
+  });
+
+  app.post('/api/vault/backup/restore', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid!;
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || body.version !== 1) {
+      res.status(400).json({ error: 'Fichier de sauvegarde invalide (version 1 attendue).' });
+      return;
+    }
+
+    const rawExternalFiles = Array.isArray(body.externalFiles) ? body.externalFiles : [];
+    if (rawExternalFiles.length > 1000) {
+      res.status(400).json({ error: 'Sauvegarde trop volumineuse (maximum 1000 liens).' });
+      return;
+    }
+
+    await syncStoreFromS3(true);
+    const existingKeys = buildOwnerExternalDedupSet(uid);
+    const nowMs = Date.now();
+    const created: StoredFileRecord[] = [];
+    let skippedDuplicates = 0;
+
+    for (const raw of rawExternalFiles) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = raw as Record<string, unknown>;
+      const rawUrl = typeof item.externalUrl === 'string' ? item.externalUrl : '';
+      const rawName = typeof item.originalName === 'string' ? item.originalName.trim() : '';
+      const parsed = parseExternalMediaUrl(rawUrl, 'auto', rawName);
+      if (!parsed) continue;
+      const dedupKey = getExternalDedupKey(parsed.externalUrl);
+      if (dedupKey && existingKeys.has(dedupKey)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      if (dedupKey) existingKeys.add(dedupKey);
+
+      const safeGroupKey =
+        typeof item.sourceGroupKey === 'string' &&
+        /^[A-Za-z0-9_-]{3,160}$/.test(item.sourceGroupKey.trim())
+          ? item.sourceGroupKey.trim()
+          : undefined;
+      const safeGroupTitle =
+        typeof item.sourceGroupTitle === 'string' && item.sourceGroupTitle.trim()
+          ? sanitizeFolderName(item.sourceGroupTitle)
+          : undefined;
+      const createdAt =
+        typeof item.createdAt === 'string' && !Number.isNaN(Date.parse(item.createdAt))
+          ? item.createdAt
+          : new Date(nowMs + created.length).toISOString();
+
+      created.push({
+        id: crypto.randomUUID(),
+        ownerUid: uid,
+        originalName: sanitizeFileName(rawName || parsed.defaultTitle),
+        mimeType: parsed.mimeType,
+        size: 0,
+        category: parsed.category,
+        folder: sanitizeFolderName(item.folder),
+        blobName: '',
+        createdAt,
+        isAdult: item.isAdult === true,
+        sourceType: parsed.sourceType,
+        externalUrl: parsed.externalUrl,
+        externalEmbedUrl: parsed.externalEmbedUrl,
+        ...(parsed.externalDownloadUrl ? { externalDownloadUrl: parsed.externalDownloadUrl } : {}),
+        previewKindOverride: parsed.previewKind,
+        ...(safeGroupKey ? { sourceGroupKey: safeGroupKey } : {}),
+        ...(safeGroupTitle && safeGroupTitle !== 'Général' ? { sourceGroupTitle: safeGroupTitle } : {}),
+      });
+    }
+
+    const prevSettings = store.ownerSettings[uid]
+      ? { ...store.ownerSettings[uid] }
+      : undefined;
+    const nextSettings: OwnerSettings = {
+      ...(store.ownerSettings[uid] || { allowDownloads: true }),
+    };
+
+    let settingsRestored = false;
+    if (body.settings && typeof body.settings === 'object') {
+      const s = body.settings as Record<string, unknown>;
+      if (typeof s.allowDownloads === 'boolean') {
+        nextSettings.allowDownloads = s.allowDownloads;
+        settingsRestored = true;
+      }
+      if (typeof s.antiCapture === 'boolean') {
+        nextSettings.antiCapture = s.antiCapture;
+        settingsRestored = true;
+      }
+      if (typeof s.publicOpenAccess === 'boolean') {
+        nextSettings.publicOpenAccess = s.publicOpenAccess;
+        settingsRestored = true;
+      }
+      if (typeof s.ownerDisplayName === 'string' && s.ownerDisplayName.trim()) {
+        nextSettings.ownerDisplayName = s.ownerDisplayName.trim().slice(0, 80);
+        settingsRestored = true;
+      }
+      if (typeof s.publicCatalogTitle === 'string' && s.publicCatalogTitle.trim()) {
+        nextSettings.publicCatalogTitle = s.publicCatalogTitle.trim().slice(0, 80);
+        settingsRestored = true;
+      }
+      if (s.adultVisibility === 'visible_locked' || s.adultVisibility === 'hidden') {
+        nextSettings.adultVisibility = s.adultVisibility;
+        settingsRestored = true;
+      }
+    }
+
+    let restoredMetaKeys = 0;
+    if (body.seriesMeta && typeof body.seriesMeta === 'object' && !Array.isArray(body.seriesMeta)) {
+      const currentMeta = { ...getOwnerSeriesMeta(uid) };
+      for (const [key, val] of Object.entries(body.seriesMeta as Record<string, unknown>)) {
+        if (Object.keys(currentMeta).length >= 200) break;
+        if (!key || key.length > 160 || !val || typeof val !== 'object') continue;
+        const entry = val as Record<string, unknown>;
+        const coverFileId =
+          typeof entry.coverFileId === 'string' &&
+          store.files.some((f) => f.ownerUid === uid && f.id === entry.coverFileId)
+            ? entry.coverFileId
+            : undefined;
+        const synopsis =
+          typeof entry.synopsis === 'string' ? entry.synopsis.trim().slice(0, 800) : undefined;
+        if (!coverFileId && !synopsis) continue;
+        currentMeta[key] = {
+          ...(coverFileId ? { coverFileId } : {}),
+          ...(synopsis ? { synopsis } : {}),
+        };
+        restoredMetaKeys += 1;
+      }
+      nextSettings.seriesMeta = currentMeta;
+    }
+
+    store.files.push(...created);
+    store.ownerSettings[uid] = nextSettings;
+    try {
+      await persistStore();
+    } catch (err) {
+      for (const r of created) {
+        const idx = store.files.findIndex((f) => f.id === r.id);
+        if (idx !== -1) store.files.splice(idx, 1);
+      }
+      if (prevSettings) {
+        store.ownerSettings[uid] = prevSettings;
+      } else {
+        delete store.ownerSettings[uid];
+      }
+      res.status(502).json({ error: getFriendlyS3WriteError(err) });
+      return;
+    }
+
+    res.json({
+      addedFiles: created.length,
+      skippedDuplicates,
+      restoredMetaKeys,
+      settingsRestored,
+      storage: computeSharedStorageSummary(),
+      seriesMeta: getOwnerSeriesMeta(uid),
+      files: created.map((f) => serializeOwnerFile(f, uid, nowMs)),
     });
   });
 
@@ -3744,9 +4313,25 @@ async function startServer() {
       return;
     }
 
+    const forceDownload = req.query.download === '1';
+    const wantRaw = req.query.raw === '1';
+    if (forceDownload && !isDownloadsAllowed(uid)) {
+      res.status(403).json({
+        error: 'Le téléchargement des fichiers est désactivé dans cet espace.',
+      });
+      return;
+    }
+
+    if (file.sourceType === 'gdrive' && wantRaw) {
+      await proxyGoogleDriveFileStream(req, res, file, false);
+      return;
+    }
+
     if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
       const extFields = normalizeExternalFields(file);
-      const target = extFields.externalEmbedUrl || extFields.externalUrl;
+      const target = forceDownload
+        ? extFields.externalDownloadUrl || extFields.externalUrl || extFields.externalEmbedUrl
+        : extFields.externalEmbedUrl || extFields.externalUrl;
       if (target) {
         res.redirect(302, target);
         return;
@@ -3754,16 +4339,8 @@ async function startServer() {
       res.status(400).json({ error: 'Ce fichier est hébergé sur un lien externe.' });
       return;
     }
-
-    const forceDownload = req.query.download === '1';
-    if (forceDownload && !isDownloadsAllowed(uid)) {
-      res.status(403).json({
-        error: 'Le téléchargement des fichiers est désactivé dans cet espace.',
-      });
-      return;
-    }
     const inlineTextMode = req.query.inline === 'text';
-    await sendFileStream(req, res, file, forceDownload, inlineTextMode, 3600);
+    await sendFileStream(req, res, file, forceDownload, inlineTextMode, file.isAdult ? 3600 : 86400);
   });
 
   // Share link management (Owner)
@@ -4269,6 +4846,11 @@ async function startServer() {
             mediaToken: '',
           };
         }
+        const previewKind = getFilePreviewKind(f);
+        const ext = normalizeExternalFields(f);
+        const maskedGroupKey = ext.sourceGroupKey
+          ? `grp-${crypto.createHash('sha256').update(ext.sourceGroupKey).digest('hex').slice(0, 12)}`
+          : undefined;
         return {
           id: f.id,
           originalName: f.originalName,
@@ -4278,10 +4860,15 @@ async function startServer() {
           folder: f.folder,
           createdAt: f.createdAt,
           canPreviewInline: getFileCanPreviewInline(f),
-          previewKind: getFilePreviewKind(f),
+          previewKind,
           isAdult: isAdultFile,
           isLockedAdult: false,
-          ...normalizeExternalFields(f),
+          sourceType: ext.sourceType,
+          ...(previewKind === 'embed' && ext.externalEmbedUrl
+            ? { externalEmbedUrl: ext.externalEmbedUrl }
+            : {}),
+          ...(maskedGroupKey ? { sourceGroupKey: maskedGroupKey } : {}),
+          ...(ext.sourceGroupTitle ? { sourceGroupTitle: ext.sourceGroupTitle } : {}),
           mediaToken: signToken({
             kind: 'share_media',
             slug: share.slug,
@@ -4471,9 +5058,25 @@ async function startServer() {
       }
     }
 
+    const forceDownload = req.query.download === '1';
+    const wantRaw = req.query.raw === '1';
+    if (forceDownload && !isDownloadsAllowed(share.ownerUid)) {
+      res.status(403).json({
+        error: 'Le téléchargement des fichiers est désactivé par le propriétaire.',
+      });
+      return;
+    }
+
+    if (file.sourceType === 'gdrive' && wantRaw) {
+      await proxyGoogleDriveFileStream(req, res, file, false);
+      return;
+    }
+
     if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
       const extFields = normalizeExternalFields(file);
-      const target = extFields.externalEmbedUrl || extFields.externalUrl;
+      const target = forceDownload
+        ? extFields.externalDownloadUrl || extFields.externalUrl || extFields.externalEmbedUrl
+        : extFields.externalEmbedUrl || extFields.externalUrl;
       if (target) {
         res.redirect(302, target);
         return;
@@ -4481,16 +5084,8 @@ async function startServer() {
       res.status(400).json({ error: 'Ce fichier est hébergé sur un lien externe.' });
       return;
     }
-
-    const forceDownload = req.query.download === '1';
-    if (forceDownload && !isDownloadsAllowed(share.ownerUid)) {
-      res.status(403).json({
-        error: 'Le téléchargement des fichiers est désactivé par le propriétaire.',
-      });
-      return;
-    }
     const inlineTextMode = req.query.inline === 'text';
-    await sendFileStream(req, res, file, forceDownload, inlineTextMode, file.isAdult ? 120 : 600);
+    await sendFileStream(req, res, file, forceDownload, inlineTextMode, file.isAdult ? 120 : 86400);
   });
 
   // =========================================================================
@@ -4515,7 +5110,20 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     const indexHtmlPath = path.resolve(distDir, 'index.html');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.endsWith('/index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+          }
+        },
+      }),
+    );
     app.get('*', (_req, res) => {
       if (!fs.existsSync(indexHtmlPath)) {
         res

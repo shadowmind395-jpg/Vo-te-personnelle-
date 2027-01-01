@@ -7,14 +7,20 @@ import {
   type User,
 } from 'firebase/auth';
 import {
+  collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
+  getDocs,
   getFirestore,
   initializeFirestore,
+  limit,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -483,3 +489,158 @@ export async function updateVaultProfile(
     handleFirestoreError(err, OperationType.UPDATE, docPath);
   }
 }
+
+export interface CloudReadingProgressInput {
+  page?: number;
+  totalPages?: number;
+  scrollRatio?: number;
+  currentTime?: number;
+  duration?: number;
+  completed?: boolean;
+  updatedAt: string;
+}
+
+const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function clampNum(val: unknown, min: number, max: number): number | undefined {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
+  return Math.min(max, Math.max(min, val));
+}
+
+export async function loadCloudReadingProgress(
+  uid: string,
+): Promise<Record<string, CloudReadingProgressInput>> {
+  if (!VALID_ID_RE.test(uid)) return {};
+  const colPath = `vaultProfiles/${uid}/readingProgress`;
+  try {
+    const q = query(
+      collection(db, 'vaultProfiles', uid, 'readingProgress'),
+      where('ownerUid', '==', uid),
+      limit(200),
+    );
+    const snap = await getDocs(q);
+    const result: Record<string, CloudReadingProgressInput> = {};
+    snap.forEach((d) => {
+      const data = d.data();
+      const updatedAtMs =
+        typeof data.updatedAtMs === 'number' && Number.isFinite(data.updatedAtMs)
+          ? data.updatedAtMs
+          : Date.now();
+      result[d.id] = {
+        ...(clampNum(data.page, 0, 100000) !== undefined ? { page: data.page } : {}),
+        ...(clampNum(data.totalPages, 0, 100000) !== undefined
+          ? { totalPages: data.totalPages }
+          : {}),
+        ...(clampNum(data.scrollRatio, 0, 1) !== undefined
+          ? { scrollRatio: data.scrollRatio }
+          : {}),
+        ...(clampNum(data.currentTime, 0, 864000) !== undefined
+          ? { currentTime: data.currentTime }
+          : {}),
+        ...(clampNum(data.duration, 0, 864000) !== undefined ? { duration: data.duration } : {}),
+        ...(typeof data.completed === 'boolean' ? { completed: data.completed } : {}),
+        updatedAt: new Date(updatedAtMs).toISOString(),
+      };
+    });
+    return result;
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.LIST, colPath);
+    } catch {
+      return {};
+    }
+  }
+}
+
+export async function upsertCloudReadingProgress(
+  uid: string,
+  fileId: string,
+  entry: CloudReadingProgressInput,
+): Promise<void> {
+  if (!VALID_ID_RE.test(uid) || !VALID_ID_RE.test(fileId)) return;
+  const docPath = `vaultProfiles/${uid}/readingProgress/${fileId}`;
+  const updatedAtMs = Math.max(0, Date.parse(entry.updatedAt) || Date.now());
+  const payload: Record<string, unknown> = {
+    ownerUid: uid,
+    fileId,
+    updatedAtMs,
+    updatedAt: serverTimestamp(),
+  };
+  const page = clampNum(entry.page, 0, 100000);
+  const totalPages = clampNum(entry.totalPages, 0, 100000);
+  const scrollRatio = clampNum(entry.scrollRatio, 0, 1);
+  const currentTime = clampNum(entry.currentTime, 0, 864000);
+  const duration = clampNum(entry.duration, 0, 864000);
+  if (page !== undefined) payload.page = page;
+  if (totalPages !== undefined) payload.totalPages = totalPages;
+  if (scrollRatio !== undefined) payload.scrollRatio = scrollRatio;
+  if (currentTime !== undefined) payload.currentTime = currentTime;
+  if (duration !== undefined) payload.duration = duration;
+  if (typeof entry.completed === 'boolean') payload.completed = entry.completed;
+
+  try {
+    await setDoc(doc(db, 'vaultProfiles', uid, 'readingProgress', fileId), payload);
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.WRITE, docPath);
+    } catch {
+      // Keep local progress intact if offline or transiently unavailable
+    }
+  }
+}
+
+export async function deleteCloudReadingProgress(uid: string, fileId: string): Promise<void> {
+  if (!VALID_ID_RE.test(uid) || !VALID_ID_RE.test(fileId)) return;
+  const docPath = `vaultProfiles/${uid}/readingProgress/${fileId}`;
+  try {
+    await deleteDoc(doc(db, 'vaultProfiles', uid, 'readingProgress', fileId));
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.DELETE, docPath);
+    } catch {
+      // Ignore transient delete failures
+    }
+  }
+}
+
+export async function loadCloudFavorites(uid: string): Promise<string[] | null> {
+  if (!VALID_ID_RE.test(uid)) return null;
+  const docPath = `vaultProfiles/${uid}/preferences/favorites`;
+  try {
+    const snap = await getDoc(doc(db, 'vaultProfiles', uid, 'preferences', 'favorites'));
+    if (!snap.exists()) return null;
+    const keys = snap.data().keys;
+    if (!Array.isArray(keys)) return [];
+    return keys
+      .filter((k): k is string => typeof k === 'string' && k.length > 0 && k.length <= 160)
+      .slice(0, 200);
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.GET, docPath);
+    } catch {
+      return null;
+    }
+  }
+}
+
+export async function saveCloudFavorites(uid: string, keys: string[]): Promise<void> {
+  if (!VALID_ID_RE.test(uid)) return;
+  const docPath = `vaultProfiles/${uid}/preferences/favorites`;
+  const cleanKeys = Array.from(
+    new Set(keys.filter((k) => typeof k === 'string' && k.length > 0 && k.length <= 160)),
+  ).slice(0, 200);
+  try {
+    await setDoc(doc(db, 'vaultProfiles', uid, 'preferences', 'favorites'), {
+      ownerUid: uid,
+      keys: cleanKeys,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.WRITE, docPath);
+    } catch {
+      // Ignore transient offline errors
+    }
+  }
+}
+

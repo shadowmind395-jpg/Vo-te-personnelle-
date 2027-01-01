@@ -16,6 +16,8 @@ import {
   signOutVault,
 } from './firebase';
 import { ALLOWED_EDITOR_EMAILS } from './utils/externalLinks';
+import { setFavoritesCloudUser } from './utils/favorites';
+import { setReadingProgressCloudUser } from './utils/readingProgress';
 import type { VaultProfile } from './types';
 
 const ALLOWED_EMAIL_SET = new Set<string>(ALLOWED_EDITOR_EMAILS);
@@ -81,6 +83,8 @@ function VaultApp() {
           await signOutVault().catch(() => {});
           setUser(null);
           setProfile(null);
+          setReadingProgressCloudUser(null);
+          setFavoritesCloudUser(null);
           setAuthError(
             'Accès réservé : seuls les comptes éditeurs autorisés peuvent gérer Voûte. Pour regarder ou lire les contenus, utilisez le lien partagé ci-dessous.',
           );
@@ -88,6 +92,8 @@ function VaultApp() {
           return;
         }
         setUser(nextUser);
+        setReadingProgressCloudUser(nextUser.uid);
+        setFavoritesCloudUser(nextUser.uid);
         try {
           const loadedProfile = await loadOrCreateVaultProfile(nextUser);
           setAuthError(null);
@@ -105,6 +111,8 @@ function VaultApp() {
       } else {
         setUser(null);
         setProfile(null);
+        setReadingProgressCloudUser(null);
+        setFavoritesCloudUser(null);
       }
       setAuthReady(true);
     });

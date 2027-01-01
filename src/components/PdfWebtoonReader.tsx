@@ -10,6 +10,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { getReadingProgress, saveReadingProgress } from '../utils/readingProgress';
+import { appendProxyParam } from '../utils/proxyFallback';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -201,38 +202,53 @@ export const PdfWebtoonReader: React.FC<PdfWebtoonReaderProps> = ({
     setLoadError(null);
     restoredRef.current = false;
 
-    const loadingTask = pdfjsLib.getDocument({
-      url: inlineUrl,
-      disableAutoFetch: false,
-      disableStream: false,
-    });
+    let currentTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
+    const loadPdf = (targetUrl: string, allowFallback: boolean) => {
+      const loadingTask = pdfjsLib.getDocument({
+        url: targetUrl,
+        disableAutoFetch: false,
+        disableStream: false,
+      });
+      currentTask = loadingTask;
 
-    loadingTask.onProgress = (progress: { loaded: number; total?: number }) => {
-      if (!active) return;
-      if (progress.total && progress.total > 0) {
-        setLoadingPct(Math.min(100, Math.round((progress.loaded / progress.total) * 100)));
-      }
+      loadingTask.onProgress = (progress: { loaded: number; total?: number }) => {
+        if (!active) return;
+        if (progress.total && progress.total > 0) {
+          setLoadingPct(Math.min(100, Math.round((progress.loaded / progress.total) * 100)));
+        }
+      };
+
+      loadingTask.promise
+        .then((doc) => {
+          if (!active) {
+            void doc.cleanup();
+            return;
+          }
+          loadedDoc = doc;
+          setPdfDoc(doc);
+          setNumPages(doc.numPages);
+        })
+        .catch(() => {
+          if (!active) return;
+          if (allowFallback) {
+            const fallbackUrl = appendProxyParam(targetUrl);
+            if (fallbackUrl) {
+              void loadingTask.destroy();
+              loadPdf(fallbackUrl, false);
+              return;
+            }
+          }
+          setLoadError('Impossible d’afficher ce PDF directement dans le lecteur.');
+        });
     };
 
-    loadingTask.promise
-      .then((doc) => {
-        if (!active) {
-          void doc.cleanup();
-          return;
-        }
-        loadedDoc = doc;
-        setPdfDoc(doc);
-        setNumPages(doc.numPages);
-      })
-      .catch(() => {
-        if (active) {
-          setLoadError('Impossible d’afficher ce PDF directement dans le lecteur.');
-        }
-      });
+    loadPdf(inlineUrl, true);
 
     return () => {
       active = false;
-      void loadingTask.destroy();
+      if (currentTask) {
+        void currentTask.destroy();
+      }
       if (loadedDoc) {
         void loadedDoc.cleanup();
       }

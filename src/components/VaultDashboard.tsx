@@ -27,6 +27,7 @@ import {
   PauseCircle,
   Pencil,
   Play,
+  RefreshCw,
   Search,
   Share2,
   ShieldCheck,
@@ -49,6 +50,7 @@ import {
 } from '../utils/format';
 import {
   getFavoriteSeriesKeys,
+  syncFavoritesFromCloud,
   toggleFavoriteSeries,
 } from '../utils/favorites';
 import {
@@ -57,6 +59,7 @@ import {
   hasInProgressState,
   isItemCompleted,
   removeReadingProgress,
+  syncReadingProgressFromCloud,
   type ReadingProgressEntry,
 } from '../utils/readingProgress';
 import {
@@ -202,6 +205,14 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   const [brandNameInput, setBrandNameInput] = useState('MythosPanel');
   const [publicRelayUrlInput, setPublicRelayUrlInput] = useState(DEFAULT_PUBLIC_RELAY_URL);
 
+  // Google Drive folder refresh & backup state
+  const [refreshingDriveKey, setRefreshingDriveKey] = useState<string | null>(null);
+  const [driveRefreshMsg, setDriveRefreshMsg] = useState<string | null>(null);
+  const [backupBusy, setBackupBusy] = useState<'export' | 'restore' | null>(null);
+  const [backupMsg, setBackupMsg] = useState<string | null>(null);
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
   // 18+ secondary lock settings
   const [adultSettings, setAdultSettings] = useState<AdultSettingsSummary>({
     hasAdultPassword: false,
@@ -313,6 +324,19 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   useEffect(() => {
     void loadVaultData();
   }, [loadVaultData]);
+
+  useEffect(() => {
+    let active = true;
+    void syncReadingProgressFromCloud(user.uid).then((merged) => {
+      if (active) setProgressMap(merged);
+    });
+    void syncFavoritesFromCloud(user.uid).then((merged) => {
+      if (active) setFavoriteKeys(merged);
+    });
+    return () => {
+      active = false;
+    };
+  }, [user.uid]);
 
   const handleUploadFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -1387,11 +1411,129 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     if (!res.ok) {
       throw new Error(data.error || 'Impossible d’ajouter ces liens.');
     }
-    if (Array.isArray(data.files)) {
+    if (Array.isArray(data.files) && data.files.length > 0) {
       setFiles((prev) => [...(data.files as VaultFile[]), ...prev]);
     }
     if (data.storage && typeof data.storage === 'object') {
       setStorageSummary(data.storage as StorageSummary);
+    }
+    const skippedDuplicates = Number(data.skippedDuplicates || 0);
+    if (skippedDuplicates > 0) {
+      const addedCount = Array.isArray(data.files) ? data.files.length : 0;
+      setProfileSavedMsg(
+        addedCount > 0
+          ? `${addedCount} ajout(s) effectué(s), ${skippedDuplicates} doublon(s) ignoré(s).`
+          : `Déjà à jour : ${skippedDuplicates} doublon(s) ignoré(s).`,
+      );
+      setTimeout(() => setProfileSavedMsg(null), 5000);
+    }
+  };
+
+  const handleRefreshDriveFolder = async (sourceGroupKey: string) => {
+    setRefreshingDriveKey(sourceGroupKey);
+    setDriveRefreshMsg(null);
+    try {
+      const token = await getIdToken();
+      const res = await fetch('/api/vault/external/refresh', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ sourceGroupKey }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Impossible d’actualiser ce dossier Drive.');
+      }
+      if (Array.isArray(data.files) && data.files.length > 0) {
+        setFiles((prev) => [...(data.files as VaultFile[]), ...prev]);
+      }
+      if (data.storage && typeof data.storage === 'object') {
+        setStorageSummary(data.storage as StorageSummary);
+      }
+      const added = Number(data.added || 0);
+      const skipped = Number(data.skippedDuplicates || 0);
+      setDriveRefreshMsg(
+        added > 0
+          ? `${added} nouveau${added > 1 ? 'x' : ''} épisode${added > 1 ? 's' : ''} ajouté${added > 1 ? 's' : ''}${skipped > 0 ? ` (${skipped} déjà présent${skipped > 1 ? 's' : ''})` : ''}.`
+          : `Dossier déjà à jour (${skipped} élément${skipped > 1 ? 's' : ''} vérifié${skipped > 1 ? 's' : ''}, aucun doublon).`,
+      );
+    } catch (err) {
+      setDriveRefreshMsg(
+        err instanceof Error ? err.message : 'Erreur lors de la synchronisation Google Drive.',
+      );
+    } finally {
+      setRefreshingDriveKey(null);
+    }
+  };
+
+  const handleExportBackup = async () => {
+    setBackupBusy('export');
+    setBackupMsg(null);
+    setBackupError(null);
+    try {
+      const token = await getIdToken();
+      const res = await fetch('/api/vault/backup', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || 'Impossible de générer la sauvegarde.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `voute-sauvegarde-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setBackupMsg('Sauvegarde téléchargée sur votre appareil.');
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : 'Erreur lors de l’export.');
+    } finally {
+      setBackupBusy(null);
+    }
+  };
+
+  const handleRestoreBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBackupBusy('restore');
+    setBackupMsg(null);
+    setBackupError(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const token = await getIdToken();
+      const res = await fetch('/api/vault/backup/restore', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(parsed),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Impossible de restaurer cette sauvegarde.');
+      }
+      await loadVaultData();
+      const added = Number(data.addedFiles || 0);
+      const skipped = Number(data.skippedDuplicates || 0);
+      const metaCount = Number(data.restoredMetaKeys || 0);
+      setBackupMsg(
+        `Restauration réussie : ${added} lien(s) ajouté(s), ${skipped} doublon(s) ignoré(s), ${metaCount} fiche(s) série mise(s) à jour.`,
+      );
+    } catch (err) {
+      setBackupError(
+        err instanceof Error ? err.message : 'Fichier de sauvegarde invalide ou illisible.',
+      );
+    } finally {
+      setBackupBusy(null);
     }
   };
 
@@ -3487,6 +3629,67 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 </button>
               </div>
             </form>
+
+            {/* Sauvegarde & Restauration */}
+            <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <Download className="w-4 h-4 text-blue-600" />
+                  <span>Sauvegarde de la bibliothèque</span>
+                </h2>
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  Exportez vos liens externes, dossiers Google Drive, jaquettes, synopsis et réglages
+                  en un fichier JSON léger (sans vos mots de passe ni vos gros fichiers vidéo B2).
+                  La restauration ignore automatiquement les doublons.
+                </p>
+              </div>
+
+              {backupError && (
+                <p className="text-xs font-medium text-rose-600">{backupError}</p>
+              )}
+              {backupMsg && (
+                <p className="text-xs font-medium text-emerald-700">{backupMsg}</p>
+              )}
+
+              <div className="flex flex-wrap gap-2.5">
+                <button
+                  type="button"
+                  disabled={backupBusy !== null}
+                  onClick={() => void handleExportBackup()}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition-colors"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>
+                    {backupBusy === 'export' ? 'Export en cours...' : 'Exporter la sauvegarde (.json)'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={backupBusy !== null}
+                  onClick={() => restoreInputRef.current?.click()}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg transition-colors"
+                >
+                  <UploadCloud className="w-4 h-4" />
+                  <span>
+                    {backupBusy === 'restore' ? 'Restauration...' : 'Restaurer une sauvegarde'}
+                  </span>
+                </button>
+
+                <input
+                  ref={restoreInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={(e) => void handleRestoreBackupFile(e)}
+                  className="hidden"
+                />
+              </div>
+
+              <p className="text-[11px] text-slate-400">
+                La reprise de lecture et vos favoris sont automatiquement synchronisés sur vos
+                appareils lorsque vous êtes connecté à votre compte Google.
+              </p>
+            </section>
           </div>
         )}
       </main>
@@ -3726,26 +3929,40 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         </div>
       )}
 
-      {activeSeries && (
-        <SeriesModal
-          series={activeSeries}
-          progressMap={progressMap}
-          isFavorite={favoriteKeys.includes(activeSeries.key)}
-          onToggleFavorite={() => handleToggleFavoriteSeries(activeSeries.key)}
-          synopsis={seriesMeta[activeSeries.key]?.synopsis}
-          coverUrl={getFileInlineUrl(seriesMeta[activeSeries.key]?.coverFileId)}
-          initialCoverFileId={seriesMeta[activeSeries.key]?.coverFileId}
-          canEditMeta
-          availableImageFiles={availableImageFiles}
-          onSaveMeta={(meta) => handleSaveSeriesMeta(activeSeries.key, meta)}
-          onClose={() => setActiveSeriesKey(null)}
-          onSelectItem={(item) => {
-            setActiveSeriesKey(null);
-            const idx = filteredFiles.findIndex((x) => x.id === item.id);
-            if (idx !== -1) setPreviewIndex(idx);
-          }}
-        />
-      )}
+      {activeSeries && (() => {
+        const driveGroupKey = activeSeries.items.find((it) =>
+          it.sourceGroupKey?.startsWith('gdrive-folder-'),
+        )?.sourceGroupKey;
+        return (
+          <SeriesModal
+            series={activeSeries}
+            progressMap={progressMap}
+            isFavorite={favoriteKeys.includes(activeSeries.key)}
+            onToggleFavorite={() => handleToggleFavoriteSeries(activeSeries.key)}
+            synopsis={seriesMeta[activeSeries.key]?.synopsis}
+            coverUrl={getFileInlineUrl(seriesMeta[activeSeries.key]?.coverFileId)}
+            initialCoverFileId={seriesMeta[activeSeries.key]?.coverFileId}
+            canEditMeta
+            availableImageFiles={availableImageFiles}
+            onSaveMeta={(meta) => handleSaveSeriesMeta(activeSeries.key, meta)}
+            onRefreshDriveFolder={
+              driveGroupKey ? () => handleRefreshDriveFolder(driveGroupKey) : undefined
+            }
+            refreshingDrive={Boolean(driveGroupKey && refreshingDriveKey === driveGroupKey)}
+            refreshMessage={driveGroupKey ? driveRefreshMsg : null}
+            onClose={() => {
+              setActiveSeriesKey(null);
+              setDriveRefreshMsg(null);
+            }}
+            onSelectItem={(item) => {
+              setActiveSeriesKey(null);
+              setDriveRefreshMsg(null);
+              const idx = filteredFiles.findIndex((x) => x.id === item.id);
+              if (idx !== -1) setPreviewIndex(idx);
+            }}
+          />
+        );
+      })()}
 
       {previewIndex !== null && (
         <MediaPreviewModal

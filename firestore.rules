@@ -91,5 +91,105 @@ service cloud.firestore {
 
       allow delete: if isVerifiedOwner(userId) && isValidId(userId);
     }
+
+    function hasParentVaultProfile(userId) {
+      return exists(/databases/$(database)/documents/vaultProfiles/$(userId));
+    }
+
+    function isValidReadingProgress(data, userId, fileId) {
+      return data.keys().hasAll(['ownerUid', 'fileId', 'updatedAtMs', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'fileId',
+          'page',
+          'totalPages',
+          'scrollRatio',
+          'currentTime',
+          'duration',
+          'completed',
+          'updatedAtMs',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == userId
+        && data.ownerUid == request.auth.uid
+        && isValidId(data.fileId)
+        && data.fileId == fileId
+        && (!('page' in data) || (data.page is number && data.page >= 0 && data.page <= 100000))
+        && (!('totalPages' in data) || (data.totalPages is number && data.totalPages >= 0 && data.totalPages <= 100000))
+        && (!('scrollRatio' in data) || (data.scrollRatio is number && data.scrollRatio >= 0 && data.scrollRatio <= 1))
+        && (!('currentTime' in data) || (data.currentTime is number && data.currentTime >= 0 && data.currentTime <= 864000))
+        && (!('duration' in data) || (data.duration is number && data.duration >= 0 && data.duration <= 864000))
+        && (!('completed' in data) || data.completed is bool)
+        && data.updatedAtMs is number
+        && data.updatedAtMs >= 0
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFavorites(data, userId) {
+      return data.keys().hasAll(['ownerUid', 'keys', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'keys', 'updatedAt'])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == userId
+        && data.ownerUid == request.auth.uid
+        && data.keys is list
+        && data.keys.size() <= 200
+        && (data.keys.size() == 0 || (data.keys[0] is string && data.keys[0].size() <= 160))
+        && data.updatedAt is timestamp;
+    }
+
+    match /vaultProfiles/{userId}/readingProgress/{fileId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(fileId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(fileId)
+        && hasParentVaultProfile(userId)
+        && isValidReadingProgress(incoming(), userId, fileId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(fileId)
+        && hasParentVaultProfile(userId)
+        && isValidReadingProgress(incoming(), userId, fileId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().fileId == existing().fileId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'page',
+          'totalPages',
+          'scrollRatio',
+          'currentTime',
+          'duration',
+          'completed',
+          'updatedAtMs',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(fileId);
+    }
+
+    match /vaultProfiles/{userId}/preferences/favorites {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && hasParentVaultProfile(userId)
+        && isValidFavorites(incoming(), userId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && hasParentVaultProfile(userId)
+        && isValidFavorites(incoming(), userId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['keys', 'updatedAt']);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+    }
   }
 }

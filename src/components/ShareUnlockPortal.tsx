@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   ArrowLeft,
   BookOpen,
@@ -38,6 +39,7 @@ import {
 } from '../utils/externalLinks';
 import {
   getFavoriteSeriesKeys,
+  syncFavoritesFromCloud,
   toggleFavoriteSeries,
 } from '../utils/favorites';
 import {
@@ -46,8 +48,10 @@ import {
   hasInProgressState,
   isItemCompleted,
   removeReadingProgress,
+  syncReadingProgressFromCloud,
   type ReadingProgressEntry,
 } from '../utils/readingProgress';
+import { auth } from '../firebase';
 import { groupIntoSeries, type SeriesGroup } from '../utils/series';
 import { AdultUnlockModal } from './AdultUnlockModal';
 import { MediaPreviewModal, type PreviewableItem } from './MediaPreviewModal';
@@ -255,6 +259,23 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
       active = false;
     };
   }, [slug]);
+
+  useEffect(() => {
+    let active = true;
+    const unsub = onAuthStateChanged(auth, (u) => {
+      if (!u || !u.emailVerified) return;
+      void syncReadingProgressFromCloud(u.uid).then((merged) => {
+        if (active) setProgressMap(merged);
+      });
+      void syncFavoritesFromCloud(u.uid).then((merged) => {
+        if (active) setFavoriteKeys(merged);
+      });
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
 
   const fetchSharedFiles = async (token: string, nextAdultToken?: string | null) => {
     setLoadingFiles(true);
@@ -508,6 +529,26 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
     const withCover = unlocked.find((g) => Boolean(seriesMeta[g.key]?.coverFileId));
     return withCover || unlocked[0] || null;
   }, [resumeItems.length, allSeriesGroups, seriesMeta]);
+
+  const recentSeriesGroups = useMemo(() => {
+    return allSeriesGroups
+      .filter((g) => !g.isLockedAdult)
+      .map((g) => {
+        const latestAt = g.items.reduce(
+          (max, it) => (it.createdAt > max ? it.createdAt : max),
+          '',
+        );
+        return { group: g, latestAt };
+      })
+      .sort((a, b) => b.latestAt.localeCompare(a.latestAt))
+      .slice(0, 10)
+      .map((x) => x.group);
+  }, [allSeriesGroups]);
+
+  const favoriteSeriesGroups = useMemo(() => {
+    if (favoriteKeys.length === 0) return [];
+    return allSeriesGroups.filter((g) => !g.isLockedAdult && favoriteKeys.includes(g.key));
+  }, [allSeriesGroups, favoriteKeys]);
 
   const unlockedPreviewItems: PreviewableItem[] = useMemo(
     () =>
@@ -1067,6 +1108,151 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
             </div>
           </section>
         )}
+
+        {/* Catalog Shelves: Derniers ajouts & Favoris */}
+        {!loadingFiles &&
+          !searchQuery.trim() &&
+          categoryFilter === 'all' &&
+          folderFilter === 'all' &&
+          !onlyFavorites &&
+          allSeriesGroups.length > 0 && (
+            <div className="space-y-5 mb-6">
+              {favoriteSeriesGroups.length > 0 && (
+                <section aria-label="Favoris">
+                  <div className="flex items-center justify-between gap-2 mb-2.5">
+                    <h2 className="text-sm font-bold text-[var(--mp-text)] flex items-center gap-1.5">
+                      <Heart className="w-3.5 h-3.5 text-[var(--mp-gold)] fill-current" />
+                      <span>Favoris</span>
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setOnlyFavorites(true)}
+                      className="text-xs font-medium text-[var(--mp-muted)] hover:text-[var(--mp-gold)] transition-colors"
+                    >
+                      Tout voir ({favoriteSeriesGroups.length})
+                    </button>
+                  </div>
+                  <div className="flex gap-3 overflow-x-auto pb-2 snap-x snap-mandatory mythos-no-scrollbar">
+                    {favoriteSeriesGroups.map((group) => {
+                      const coverUrl = getSafeCoverUrl(seriesMeta[group.key]?.coverFileId);
+                      const toneIndex = hashTitleToStyleIndex(group.title);
+                      const posterBg =
+                        portalTheme === 'light'
+                          ? POSTER_TONES_LIGHT[toneIndex]
+                          : POSTER_TONES[toneIndex];
+                      return (
+                        <button
+                          key={`fav-${group.key}`}
+                          type="button"
+                          onClick={() => setActiveSeriesKey(group.key)}
+                          className="group w-32 sm:w-36 shrink-0 snap-start text-left"
+                        >
+                          <div className="relative aspect-[2/3] w-full rounded-xl overflow-hidden border border-[var(--mp-border)] group-hover:border-[var(--mp-gold)]/60 transition-colors">
+                            {coverUrl ? (
+                              <img
+                                src={coverUrl}
+                                alt={group.title}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover group-hover:scale-[1.04] transition-transform duration-300"
+                              />
+                            ) : (
+                              <div
+                                className="w-full h-full flex flex-col justify-end p-3"
+                                style={{ background: posterBg }}
+                              >
+                                <span className="text-xs font-bold leading-tight text-white line-clamp-3">
+                                  {group.title}
+                                </span>
+                              </div>
+                            )}
+                            <span className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/60 text-[var(--mp-gold)] flex items-center justify-center">
+                              <Heart className="w-3 h-3 fill-current" />
+                            </span>
+                          </div>
+                          <p className="text-xs font-semibold text-[var(--mp-text)] truncate mt-1.5">
+                            {group.title}
+                          </p>
+                          <p className="text-[11px] text-[var(--mp-muted)]">
+                            {group.items.length} {group.category === 'video' ? 'ép.' : 'ch.'}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {recentSeriesGroups.length > 0 && (
+                <section aria-label="Derniers ajouts">
+                  <div className="flex items-center justify-between gap-2 mb-2.5">
+                    <h2 className="text-sm font-bold text-[var(--mp-text)]">Derniers ajouts</h2>
+                    <span className="text-[11px] font-medium text-[var(--mp-muted)]">
+                      {recentSeriesGroups.length} série{recentSeriesGroups.length > 1 ? 's' : ''}
+                    </span>
+                  </div>
+                  <div className="flex gap-3 overflow-x-auto pb-2 snap-x snap-mandatory mythos-no-scrollbar">
+                    {recentSeriesGroups.map((group) => {
+                      const coverUrl = getSafeCoverUrl(seriesMeta[group.key]?.coverFileId);
+                      const toneIndex = hashTitleToStyleIndex(group.title);
+                      const posterBg =
+                        portalTheme === 'light'
+                          ? POSTER_TONES_LIGHT[toneIndex]
+                          : POSTER_TONES[toneIndex];
+                      const completedCount = group.items.filter((it) =>
+                        isItemCompleted(progressMap[it.id]),
+                      ).length;
+                      const pct =
+                        group.items.length > 0 && completedCount > 0
+                          ? Math.min(100, Math.round((completedCount / group.items.length) * 100))
+                          : 0;
+                      return (
+                        <button
+                          key={`recent-${group.key}`}
+                          type="button"
+                          onClick={() => setActiveSeriesKey(group.key)}
+                          className="group w-32 sm:w-36 shrink-0 snap-start text-left"
+                        >
+                          <div className="relative aspect-[2/3] w-full rounded-xl overflow-hidden border border-[var(--mp-border)] group-hover:border-[var(--mp-crimson)]/60 transition-colors">
+                            {coverUrl ? (
+                              <img
+                                src={coverUrl}
+                                alt={group.title}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover group-hover:scale-[1.04] transition-transform duration-300"
+                              />
+                            ) : (
+                              <div
+                                className="w-full h-full flex flex-col justify-end p-3"
+                                style={{ background: posterBg }}
+                              >
+                                <span className="text-xs font-bold leading-tight text-white line-clamp-3">
+                                  {group.title}
+                                </span>
+                              </div>
+                            )}
+                            {pct > 0 && (
+                              <div className="absolute bottom-0 inset-x-0 h-1 bg-black/50">
+                                <div
+                                  className="h-full bg-[var(--mp-crimson)]"
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                          <p className="text-xs font-semibold text-[var(--mp-text)] truncate mt-1.5">
+                            {group.title}
+                          </p>
+                          <p className="text-[11px] text-[var(--mp-muted)]">
+                            {group.items.length} {group.category === 'video' ? 'ép.' : 'ch.'}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+            </div>
+          )}
 
         {/* Banner when viewing locked 18+ tab */}
         {categoryFilter === 'adult' && !adultUnlocked && (

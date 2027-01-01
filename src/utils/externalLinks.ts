@@ -13,8 +13,7 @@ export function formatFileSizeOrSource(
   size: number,
   sourceType?: FileSourceType,
 ): string {
-  if (sourceType === 'gdrive') return 'Google Drive';
-  if (sourceType === 'external') return 'Lien externe';
+  if (sourceType === 'gdrive' || sourceType === 'external') return 'En ligne';
   return formatBytes(size);
 }
 
@@ -63,18 +62,26 @@ export function resolveItemPreviewUrls(
   inlineUrl: string;
   inlineTextUrl: string;
   downloadUrl: string;
+  rawProxyUrl: string;
 } {
   if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
     const inline = file.externalEmbedUrl || file.externalUrl || '';
+    const isGdrive = file.sourceType === 'gdrive';
+    const sep = baseApiUrl.includes('?') ? '&' : '?';
     return {
       inlineUrl: inline,
       inlineTextUrl: inline,
-      downloadUrl: file.externalDownloadUrl || file.externalUrl || '',
+      downloadUrl: isGdrive
+        ? `${baseApiUrl}${sep}download=1`
+        : file.externalDownloadUrl || file.externalUrl || '',
+      rawProxyUrl: isGdrive ? `${baseApiUrl}${sep}raw=1` : inline,
     };
   }
+  const sep = baseApiUrl.includes('?') ? '&' : '?';
   return {
     inlineUrl: baseApiUrl,
-    inlineTextUrl: `${baseApiUrl}&inline=text`,
-    downloadUrl: `${baseApiUrl}&download=1`,
+    inlineTextUrl: `${baseApiUrl}${sep}inline=text`,
+    downloadUrl: `${baseApiUrl}${sep}download=1`,
+    rawProxyUrl: baseApiUrl,
   };
 }

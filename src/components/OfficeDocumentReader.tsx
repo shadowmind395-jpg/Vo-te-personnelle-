@@ -12,6 +12,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { naturalCompare } from '../utils/format';
+import { fetchWithProxyFallback } from '../utils/proxyFallback';
 
 interface OfficeDocumentReaderProps {
   inlineUrl: string;
@@ -574,7 +575,7 @@ export const OfficeDocumentReader: React.FC<OfficeDocumentReaderProps> = ({
     setActiveSheet(0);
     setActiveChapter(0);
 
-    fetch(inlineUrl, { signal: controller.signal })
+    fetchWithProxyFallback(inlineUrl, { signal: controller.signal })
       .then(async (res) => {
         if (!res.ok) {
           throw new Error(getHttpErrorMessage(res.status));

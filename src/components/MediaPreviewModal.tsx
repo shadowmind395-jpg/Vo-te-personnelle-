@@ -30,6 +30,7 @@ import { getReadingProgress, saveReadingProgress } from '../utils/readingProgres
 import { formatFileSizeOrSource } from '../utils/externalLinks';
 import { findAdjacentEpisode } from '../utils/series';
 import { findMatchingSubtitle, srtToVtt } from '../utils/subtitles';
+import { fetchWithProxyFallback } from '../utils/proxyFallback';
 import { useAntiCapture } from '../utils/useAntiCapture';
 import { ComicArchiveReader } from './ComicArchiveReader';
 import { HtmlArtifactReader } from './HtmlArtifactReader';
@@ -55,6 +56,7 @@ export interface PreviewableItem {
   inlineUrl: string;
   inlineTextUrl: string;
   downloadUrl: string;
+  rawProxyUrl?: string;
 }
 
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 2] as const;
@@ -200,6 +202,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const [reportSent, setReportSent] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [gdriveReaderMode, setGdriveReaderMode] = useState<'auto' | 'embed' | 'pdf' | 'cbz'>('auto');
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const lastSavedTimeRef = useRef<number>(0);
@@ -289,7 +292,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     setSubtitleUrl(null);
     if (!matchedSubtitle) return;
     const controller = new AbortController();
-    fetch(matchedSubtitle.inlineTextUrl, { signal: controller.signal })
+    fetchWithProxyFallback(matchedSubtitle.inlineTextUrl, { signal: controller.signal })
       .then((r) => (r.ok ? r.text() : ''))
       .then((raw) => {
         if (!raw.trim()) return;
@@ -374,6 +377,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     setReportOpen(false);
     setReportSent(false);
     setReportError(null);
+    setGdriveReaderMode('auto');
     setTextTruncated(false);
     setTextError(null);
     setTextLoading(false);
@@ -390,7 +394,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     if (item.previewKind === 'text') {
       const controller = new AbortController();
       setTextLoading(true);
-      fetch(item.inlineTextUrl, { signal: controller.signal })
+      fetchWithProxyFallback(item.inlineTextUrl, { signal: controller.signal })
         .then(async (r) => {
           if (!r.ok) {
             throw new Error(describeMediaHttpError(r.status, 'text'));
@@ -691,9 +695,9 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             {allowDownloads && item.downloadUrl && (
               <a
                 href={item.downloadUrl}
-                download={item.sourceType === 'upload' || !item.sourceType ? item.originalName : undefined}
-                target={item.sourceType === 'gdrive' || item.sourceType === 'external' ? '_blank' : undefined}
-                rel={item.sourceType === 'gdrive' || item.sourceType === 'external' ? 'noopener noreferrer' : undefined}
+                download={item.sourceType === 'external' ? undefined : item.originalName}
+                target={item.sourceType === 'external' ? '_blank' : undefined}
+                rel={item.sourceType === 'external' ? 'noopener noreferrer' : undefined}
                 className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-4 h-4" />
@@ -752,58 +756,143 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           </button>
         )}
 
-        {item.previewKind === 'embed' ? (
-          <div className="w-full h-full flex flex-col items-center justify-center p-0 sm:p-3 gap-2 overflow-hidden bg-black">
-            <div className="relative flex-1 min-h-0 w-full rounded-none sm:rounded-xl overflow-hidden border-0 sm:border border-slate-800 bg-black">
-              {item.sourceType === 'gdrive' && (
-                <div
-                  className="absolute top-0 right-0 w-28 h-16 z-30 cursor-default"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    e.preventDefault();
-                  }}
-                  title="Sécurité de lecture"
+        {(() => {
+          const isGdriveFile = item.sourceType === 'gdrive' && Boolean(item.rawProxyUrl);
+          const effectivePreviewKind: PreviewKind =
+            isGdriveFile && gdriveReaderMode !== 'auto' ? gdriveReaderMode : item.previewKind;
+          const readerInlineUrl =
+            isGdriveFile && item.rawProxyUrl ? item.rawProxyUrl : item.inlineUrl;
+
+          if (effectivePreviewKind === 'embed') {
+            return (
+              <div className="w-full h-full flex flex-col items-center justify-center p-0 sm:p-3 gap-2 overflow-hidden bg-black">
+                <div className="relative flex-1 min-h-0 w-full rounded-none sm:rounded-xl overflow-hidden border-0 sm:border border-slate-800 bg-black">
+                  {item.sourceType === 'gdrive' && (
+                    <div
+                      className="absolute top-0 right-0 w-28 h-16 z-30 cursor-default"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                      }}
+                      title="Sécurité de lecture"
+                    />
+                  )}
+                  <iframe
+                    key={`${item.id}-${retryToken}`}
+                    src={item.externalEmbedUrl || item.inlineUrl}
+                    title={item.originalName}
+                    allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                    allowFullScreen
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full border-0 bg-black"
+                  />
+                </div>
+                <div className="w-full flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-900 border-t sm:border border-slate-800 rounded-none sm:rounded-xl shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300 min-w-0">
+                    <span className="px-2 py-0.5 text-[10px] font-semibold bg-blue-600/25 text-blue-300 border border-blue-500/40 rounded shrink-0">
+                      {formatFileSizeOrSource(item.size, item.sourceType)}
+                    </span>
+                    {isGdriveFile && (item.category === 'webtoon' || item.category === 'manga' || item.category === 'document') && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setGdriveReaderMode('cbz')}
+                          className="px-2 py-1 text-[11px] font-medium text-slate-100 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors"
+                          title="Lire l’archive directement dans le lecteur intégré"
+                        >
+                          Lecteur Webtoon
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setGdriveReaderMode('pdf')}
+                          className="px-2 py-1 text-[11px] font-medium text-slate-100 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors"
+                          title="Lire le PDF directement dans le lecteur intégré"
+                        >
+                          Lecteur PDF
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={!hasPrev}
+                      onClick={() => hasPrev && onChangeIndex(prevTargetIndex)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed rounded-lg transition-colors"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      <span>Ép. préc.</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!hasNext}
+                      onClick={() => hasNext && onChangeIndex(nextTargetIndex)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-35 disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed rounded-lg transition-colors"
+                    >
+                      <span>Ép. suiv.</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          }
+
+          if (effectivePreviewKind === 'cbz') {
+            return (
+              <div className="relative w-full h-full">
+                {isGdriveFile && (
+                  <button
+                    type="button"
+                    onClick={() => setGdriveReaderMode('embed')}
+                    className="absolute top-3 right-3 z-20 px-2.5 py-1.5 text-[11px] font-medium text-slate-100 bg-slate-900/90 hover:bg-slate-800 border border-slate-700 rounded-lg shadow-lg"
+                  >
+                    Lecteur alternatif
+                  </button>
+                )}
+                <ComicArchiveReader
+                  fileId={item.id}
+                  inlineUrl={readerInlineUrl}
+                  downloadUrl={item.downloadUrl}
+                  fileName={item.originalName}
+                  allowDownloads={allowDownloads}
+                  nextChapterTitle={nextChapterTitle}
+                  onNextChapter={handleNextChapter}
+                  onProgressUpdated={onProgressUpdated}
                 />
-              )}
-              <iframe
-                key={`${item.id}-${retryToken}`}
-                src={item.externalEmbedUrl || item.inlineUrl}
-                title={item.originalName}
-                allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
-                allowFullScreen
-                referrerPolicy="no-referrer"
-                className="w-full h-full border-0 bg-black"
-              />
-            </div>
-            <div className="w-full flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-900 border-t sm:border border-slate-800 rounded-none sm:rounded-xl shrink-0">
-              <div className="flex items-center gap-2 text-xs text-slate-300 min-w-0">
-                <span className="px-2 py-0.5 text-[10px] font-semibold bg-blue-600/25 text-blue-300 border border-blue-500/40 rounded shrink-0">
-                  {formatFileSizeOrSource(item.size, item.sourceType)}
-                </span>
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  disabled={!hasPrev}
-                  onClick={() => hasPrev && onChangeIndex(prevTargetIndex)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed rounded-lg transition-colors"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                  <span>Ép. préc.</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!hasNext}
-                  onClick={() => hasNext && onChangeIndex(nextTargetIndex)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-35 disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed rounded-lg transition-colors"
-                >
-                  <span>Ép. suiv.</span>
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
+            );
+          }
+
+          if (effectivePreviewKind === 'pdf') {
+            return (
+              <div className="relative w-full h-full">
+                {isGdriveFile && (
+                  <button
+                    type="button"
+                    onClick={() => setGdriveReaderMode('embed')}
+                    className="absolute top-3 right-3 z-20 px-2.5 py-1.5 text-[11px] font-medium text-slate-100 bg-slate-900/90 hover:bg-slate-800 border border-slate-700 rounded-lg shadow-lg"
+                  >
+                    Lecteur alternatif
+                  </button>
+                )}
+                <PdfWebtoonReader
+                  fileId={item.id}
+                  inlineUrl={readerInlineUrl}
+                  downloadUrl={item.downloadUrl}
+                  fileName={item.originalName}
+                  allowDownloads={allowDownloads}
+                  nextChapterTitle={nextChapterTitle}
+                  onNextChapter={handleNextChapter}
+                  onProgressUpdated={onProgressUpdated}
+                />
               </div>
-            </div>
-          </div>
-        ) : item.previewKind === 'html' ? (
+            );
+          }
+
+          return null;
+        })()}
+        {item.previewKind === 'html' ? (
           <HtmlArtifactReader
             inlineTextUrl={item.inlineTextUrl}
             downloadUrl={item.downloadUrl}
@@ -813,29 +902,10 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             nextChapterTitle={nextChapterTitle}
             onNextChapter={handleNextChapter}
           />
-        ) : item.previewKind === 'cbz' ? (
-          <ComicArchiveReader
-            fileId={item.id}
-            inlineUrl={item.inlineUrl}
-            downloadUrl={item.downloadUrl}
-            fileName={item.originalName}
-            allowDownloads={allowDownloads}
-            nextChapterTitle={nextChapterTitle}
-            onNextChapter={handleNextChapter}
-            onProgressUpdated={onProgressUpdated}
-          />
-        ) : item.previewKind === 'pdf' ? (
-          <PdfWebtoonReader
-            fileId={item.id}
-            inlineUrl={item.inlineUrl}
-            downloadUrl={item.downloadUrl}
-            fileName={item.originalName}
-            allowDownloads={allowDownloads}
-            nextChapterTitle={nextChapterTitle}
-            onNextChapter={handleNextChapter}
-            onProgressUpdated={onProgressUpdated}
-          />
-        ) : item.previewKind === 'office' || item.previewKind === 'epub' ? (
+        ) : (item.sourceType === 'gdrive' && gdriveReaderMode !== 'auto') ||
+          item.previewKind === 'embed' ||
+          item.previewKind === 'cbz' ||
+          item.previewKind === 'pdf' ? null : item.previewKind === 'office' || item.previewKind === 'epub' ? (
           <OfficeDocumentReader
             inlineUrl={item.inlineUrl}
             downloadUrl={item.downloadUrl}

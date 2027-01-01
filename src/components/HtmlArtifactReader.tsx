@@ -8,6 +8,7 @@ import {
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
+import { fetchWithProxyFallback } from '../utils/proxyFallback';
 
 interface HtmlArtifactReaderProps {
   inlineTextUrl: string;
@@ -52,7 +53,7 @@ export const HtmlArtifactReader: React.FC<HtmlArtifactReaderProps> = ({
     setError(null);
     setHtmlSource(null);
 
-    fetch(inlineTextUrl, { signal: controller.signal })
+    fetchWithProxyFallback(inlineTextUrl, { signal: controller.signal })
       .then(async (res) => {
         if (!res.ok) throw new Error('HTTP error');
         return res.text();

@@ -6,6 +6,7 @@ import {
   ImagePlus,
   Lock,
   Play,
+  RefreshCw,
   X,
 } from 'lucide-react';
 import { formatDuration, isNewFile } from '../utils/format';
@@ -31,6 +32,9 @@ interface SeriesModalProps<T extends SeriesCapableItem & { size: number; sourceT
   initialCoverFileId?: string;
   availableImageFiles?: Array<{ id: string; originalName: string }>;
   onSaveMeta?: (meta: { coverFileId?: string; synopsis?: string }) => Promise<void>;
+  onRefreshDriveFolder?: () => Promise<void>;
+  refreshingDrive?: boolean;
+  refreshMessage?: string | null;
   mythosDark?: boolean;
 }
 
@@ -47,6 +51,9 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
   initialCoverFileId,
   availableImageFiles = [],
   onSaveMeta,
+  onRefreshDriveFolder,
+  refreshingDrive = false,
+  refreshMessage = null,
   mythosDark = false,
 }: SeriesModalProps<T>) {
   const versions: string[] = Array.from(
@@ -217,6 +224,21 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
                 <Heart className={`w-4 h-4 ${isFavorite ? 'fill-current' : ''}`} />
               </button>
             )}
+            {canEditMeta && onRefreshDriveFolder && (
+              <button
+                type="button"
+                disabled={refreshingDrive}
+                onClick={() => void onRefreshDriveFolder()}
+                aria-label="Actualiser le dossier Google Drive"
+                title="Actualiser le dossier Drive (ajoute seulement les nouveaux épisodes)"
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 rounded-lg transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingDrive ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">
+                  {refreshingDrive ? 'Sync...' : 'Actualiser'}
+                </span>
+              </button>
+            )}
             {canEditMeta && onSaveMeta && (
               <button
                 type="button"
@@ -247,6 +269,12 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
             </button>
           </div>
         </div>
+
+        {refreshMessage && (
+          <div className="px-5 py-2 bg-blue-50 border-b border-blue-200 text-xs font-medium text-blue-800 shrink-0">
+            {refreshMessage}
+          </div>
+        )}
 
         {/* Owner Cover & Synopsis Editor */}
         {canEditMeta && editingMeta && onSaveMeta && (

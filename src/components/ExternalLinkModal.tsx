@@ -135,12 +135,21 @@ export const ExternalLinkModal: React.FC<ExternalLinkModalProps> = ({
         </div>
 
         <div className="p-5 overflow-y-auto space-y-4">
-          <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-[11px] text-blue-900 leading-relaxed">
-            <strong>Astuce Google Drive :</strong> réglez le fichier ou le dossier sur{' '}
-            <em>« Tous les utilisateurs disposant du lien : Lecteur »</em> puis collez le lien ci-dessous.
-            Si vous collez un <strong>dossier Google Drive</strong>, tous ses épisodes sont importés
-            automatiquement dans la série ! Format multi-lignes :{' '}
-            <code className="px-1 py-0.5 bg-white/80 rounded">Titre | Lien</code>.
+          <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-[11px] text-blue-900 leading-relaxed space-y-1">
+            <div>
+              <strong>Astuce Google Drive :</strong> réglez le fichier ou le dossier sur{' '}
+              <em>« Tous les utilisateurs disposant du lien : Lecteur »</em> puis collez le lien ci-dessous.
+              Si vous collez un <strong>dossier Google Drive</strong>, tous ses épisodes sont importés
+              automatiquement dans la série ! Format multi-lignes :{' '}
+              <code className="px-1 py-0.5 bg-white/80 rounded">Titre | Lien</code>.
+            </div>
+            <div className="text-blue-800/90">
+              <strong>Économie de quota :</strong> privilégiez les <strong>PDF (&lt; 100 Mo)</strong>,
+              vidéos et images (compressés en WebP/JPG léger) pour consommer{' '}
+              <strong>0 Mo Render</strong> et <strong>0 Go B2</strong>. Les archives{' '}
+              <code>.cbz</code> / <code>.zip</code> s’ouvrent dans le lecteur Webtoon mais consomment
+              la bande passante Render.
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

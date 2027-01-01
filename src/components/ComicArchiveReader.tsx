@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { formatBytes, naturalCompare } from '../utils/format';
 import { getReadingProgress, saveReadingProgress } from '../utils/readingProgress';
+import { fetchWithProxyFallback } from '../utils/proxyFallback';
 
 interface ComicArchiveReaderProps {
   fileId: string;
@@ -41,10 +42,13 @@ const TEXT_EXT_REGEX = /\.(txt|md|csv|tsv|json|xml|yaml|yml|log|srt|vtt|html?|cs
 
 function getArchiveHttpError(status: number): string {
   if (status === 403) {
-    return 'Lecture refusée par le stockage cloud (vérifiez les droits Read sur Backblaze B2).';
+    return 'Lecture refusée par le stockage cloud (vérifiez le partage public ou les droits de lecture).';
   }
   if (status === 404) {
     return 'Archive introuvable sur le stockage cloud.';
+  }
+  if (status === 502) {
+    return 'Lecture directe indisponible pour ce fichier. Utilisez le bouton Télécharger.';
   }
   if (status === 503) {
     return 'Quota de téléchargement du stockage cloud temporairement atteint.';
@@ -90,7 +94,7 @@ export const ComicArchiveReader: React.FC<ComicArchiveReaderProps> = ({
     setCurrentPage(1);
     restoredRef.current = false;
 
-    fetch(inlineUrl, { signal: controller.signal })
+    fetchWithProxyFallback(inlineUrl, { signal: controller.signal })
       .then(async (res) => {
         if (!res.ok) throw new Error(getArchiveHttpError(res.status));
         return res.arrayBuffer();
