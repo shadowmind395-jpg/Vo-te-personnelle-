@@ -7,6 +7,7 @@ import {
   Lock,
   Play,
   RefreshCw,
+  Trash2,
   X,
 } from 'lucide-react';
 import { formatDuration, isNewFile } from '../utils/format';
@@ -35,6 +36,8 @@ interface SeriesModalProps<T extends SeriesCapableItem & { size: number; sourceT
   onRefreshDriveFolder?: () => Promise<void>;
   refreshingDrive?: boolean;
   refreshMessage?: string | null;
+  onDeleteItem?: (item: T) => Promise<boolean>;
+  onDeleteSeries?: (items: T[]) => Promise<void>;
   mythosDark?: boolean;
 }
 
@@ -54,6 +57,8 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
   onRefreshDriveFolder,
   refreshingDrive = false,
   refreshMessage = null,
+  onDeleteItem,
+  onDeleteSeries,
   mythosDark = false,
 }: SeriesModalProps<T>) {
   const versions: string[] = Array.from(
@@ -66,6 +71,12 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
   const [synopsisDraft, setSynopsisDraft] = useState(synopsis || '');
   const [savingMeta, setSavingMeta] = useState(false);
   const [metaError, setMetaError] = useState<string | null>(null);
+  const [confirmDeleteSeries, setConfirmDeleteSeries] = useState(false);
+  const [deletingSeries, setDeletingSeries] = useState(false);
+  const [deletingItemId, setDeletingItemId] = useState<string | null>(null);
+  const [confirmDeleteItemId, setConfirmDeleteItemId] = useState<string | null>(null);
+
+  const hasDriveLinks = series.items.some((it) => it.sourceType === 'gdrive');
 
   const completedCount = series.items.filter((it) => isItemCompleted(progressMap[it.id])).length;
   const unwatchedCount = series.items.length - completedCount;
@@ -255,6 +266,18 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
                 <ImagePlus className="w-4 h-4" />
               </button>
             )}
+            {canEditMeta && onDeleteSeries && (
+              <button
+                type="button"
+                disabled={deletingSeries}
+                onClick={() => setConfirmDeleteSeries((v) => !v)}
+                aria-label="Supprimer cette série de Voûte"
+                title="Supprimer cette série / ces liens de Voûte"
+                className="p-2 text-rose-500 hover:text-rose-700 hover:bg-rose-50 disabled:opacity-50 rounded-lg transition-colors"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -273,6 +296,42 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
         {refreshMessage && (
           <div className="px-5 py-2 bg-blue-50 border-b border-blue-200 text-xs font-medium text-blue-800 shrink-0">
             {refreshMessage}
+          </div>
+        )}
+
+        {canEditMeta && confirmDeleteSeries && onDeleteSeries && (
+          <div className="px-5 py-3 bg-rose-50 border-b border-rose-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <p className="text-xs text-rose-900">
+              Retirer <strong>{series.items.length}</strong>{' '}
+              {series.items.length > 1 ? 'éléments' : 'élément'} de Voûte ?
+              {hasDriveLinks ? ' (Les fichiers sur Google Drive ne seront pas effacés.)' : ''}
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={deletingSeries}
+                onClick={() => setConfirmDeleteSeries(false)}
+                className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md disabled:opacity-50"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                disabled={deletingSeries}
+                onClick={async () => {
+                  setDeletingSeries(true);
+                  try {
+                    await onDeleteSeries(series.items);
+                  } finally {
+                    setDeletingSeries(false);
+                    setConfirmDeleteSeries(false);
+                  }
+                }}
+                className="px-2.5 py-1 text-[11px] font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-md disabled:opacity-50"
+              >
+                {deletingSeries ? 'Suppression...' : 'Confirmer'}
+              </button>
+            </div>
           </div>
         )}
 
@@ -460,12 +519,15 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
                       {header}
                     </div>
                   )}
+                  <div
+                    className={`w-full px-5 py-3.5 flex items-center gap-2 transition-colors ${
+                      mythosDark ? 'hover:bg-[#1B202C]' : 'hover:bg-slate-50'
+                    }`}
+                  >
                   <button
                     type="button"
                     onClick={() => onSelectItem(ep)}
-                    className={`w-full px-5 py-3.5 flex items-center gap-3 transition-colors text-left ${
-                      mythosDark ? 'hover:bg-[#1B202C]' : 'hover:bg-slate-50'
-                    }`}
+                    className="flex-1 min-w-0 flex items-center gap-3 text-left"
                   >
                 <div
                   className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 text-xs font-bold tabular-nums ${
@@ -583,6 +645,51 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
                   )}
                 </div>
                 </button>
+                {canEditMeta && onDeleteItem && (
+                  confirmDeleteItemId === ep.id ? (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={deletingItemId === ep.id}
+                        onClick={async () => {
+                          setDeletingItemId(ep.id);
+                          try {
+                            await onDeleteItem(ep);
+                          } finally {
+                            setDeletingItemId(null);
+                            setConfirmDeleteItemId(null);
+                          }
+                        }}
+                        className="px-2 py-1 text-[10px] font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded disabled:opacity-50"
+                      >
+                        {deletingItemId === ep.id ? '...' : 'Oui'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingItemId === ep.id}
+                        onClick={() => setConfirmDeleteItemId(null)}
+                        className="px-1.5 py-1 text-[10px] font-medium text-slate-600 hover:bg-slate-200 rounded disabled:opacity-50"
+                      >
+                        Non
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteItemId(ep.id)}
+                      aria-label={`Supprimer ${ep.originalName}`}
+                      title={
+                        ep.sourceType === 'gdrive'
+                          ? 'Retirer ce lien Drive de Voûte (sans supprimer le fichier sur Drive)'
+                          : 'Supprimer ce fichier'
+                      }
+                      className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )
+                )}
+                </div>
                 </React.Fragment>
               );
             });

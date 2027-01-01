@@ -821,14 +821,48 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     }
   };
 
+  const handleDeleteFilesBatch = async (fileIds: string[]): Promise<string[]> => {
+    const uniqueIds = Array.from(new Set(fileIds.filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+    try {
+      const token = await getIdToken();
+      const res = await fetch('/api/vault/files/bulk-delete', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ fileIds: uniqueIds }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Impossible de supprimer les éléments sélectionnés.');
+        return uniqueIds;
+      }
+      if (data.storage && typeof data.storage === 'object') {
+        setStorageSummary(data.storage as StorageSummary);
+      }
+      const deletedSet = new Set<string>(
+        Array.isArray(data.deletedIds) ? (data.deletedIds as string[]) : uniqueIds,
+      );
+      setFiles((prev) => prev.filter((f) => !deletedSet.has(f.id)));
+      setSelectedFileIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+      setShares((prev) =>
+        prev.map((s) => ({
+          ...s,
+          fileIds: s.fileIds.filter((id) => !deletedSet.has(id)),
+        })),
+      );
+      return uniqueIds.filter((id) => !deletedSet.has(id));
+    } catch {
+      setErrorMsg('Impossible de supprimer les éléments sélectionnés.');
+      return uniqueIds;
+    }
+  };
+
   const handleBulkDelete = async () => {
     if (selectedFileIds.length === 0) return;
-    const ids = [...selectedFileIds];
-    const remaining: string[] = [];
-    for (const id of ids) {
-      const ok = await handleDeleteFile(id);
-      if (!ok) remaining.push(id);
-    }
+    const remaining = await handleDeleteFilesBatch(selectedFileIds);
     setSelectedFileIds(remaining);
   };
 
@@ -1429,36 +1463,48 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     }
   };
 
-  const handleRefreshDriveFolder = async (sourceGroupKey: string) => {
-    setRefreshingDriveKey(sourceGroupKey);
+  const handleRefreshDriveFolder = async (sourceGroupKeys: string[]) => {
+    const keys = Array.from(new Set(sourceGroupKeys.filter(Boolean)));
+    if (keys.length === 0) return;
+    setRefreshingDriveKey(keys[0]);
     setDriveRefreshMsg(null);
+    let totalAdded = 0;
+    let totalSkipped = 0;
+    let lastError: string | null = null;
     try {
       const token = await getIdToken();
-      const res = await fetch('/api/vault/external/refresh', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ sourceGroupKey }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || 'Impossible d’actualiser ce dossier Drive.');
+      for (const sourceGroupKey of keys) {
+        const res = await fetch('/api/vault/external/refresh', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ sourceGroupKey }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          lastError = data.error || 'Impossible d’actualiser ce dossier Drive.';
+          continue;
+        }
+        if (Array.isArray(data.files) && data.files.length > 0) {
+          setFiles((prev) => [...(data.files as VaultFile[]), ...prev]);
+        }
+        if (data.storage && typeof data.storage === 'object') {
+          setStorageSummary(data.storage as StorageSummary);
+        }
+        totalAdded += Number(data.added || 0);
+        totalSkipped += Number(data.skippedDuplicates || 0);
       }
-      if (Array.isArray(data.files) && data.files.length > 0) {
-        setFiles((prev) => [...(data.files as VaultFile[]), ...prev]);
+      if (lastError && totalAdded === 0 && totalSkipped === 0) {
+        setDriveRefreshMsg(lastError);
+      } else {
+        setDriveRefreshMsg(
+          totalAdded > 0
+            ? `${totalAdded} nouveau${totalAdded > 1 ? 'x' : ''} épisode${totalAdded > 1 ? 's' : ''} ajouté${totalAdded > 1 ? 's' : ''}${totalSkipped > 0 ? ` (${totalSkipped} déjà présent${totalSkipped > 1 ? 's' : ''})` : ''}.`
+            : `Dossier déjà à jour (${totalSkipped} élément${totalSkipped > 1 ? 's' : ''} vérifié${totalSkipped > 1 ? 's' : ''}, aucun doublon).`,
+        );
       }
-      if (data.storage && typeof data.storage === 'object') {
-        setStorageSummary(data.storage as StorageSummary);
-      }
-      const added = Number(data.added || 0);
-      const skipped = Number(data.skippedDuplicates || 0);
-      setDriveRefreshMsg(
-        added > 0
-          ? `${added} nouveau${added > 1 ? 'x' : ''} épisode${added > 1 ? 's' : ''} ajouté${added > 1 ? 's' : ''}${skipped > 0 ? ` (${skipped} déjà présent${skipped > 1 ? 's' : ''})` : ''}.`
-          : `Dossier déjà à jour (${skipped} élément${skipped > 1 ? 's' : ''} vérifié${skipped > 1 ? 's' : ''}, aucun doublon).`,
-      );
     } catch (err) {
       setDriveRefreshMsg(
         err instanceof Error ? err.message : 'Erreur lors de la synchronisation Google Drive.',
@@ -3930,9 +3976,13 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       )}
 
       {activeSeries && (() => {
-        const driveGroupKey = activeSeries.items.find((it) =>
-          it.sourceGroupKey?.startsWith('gdrive-folder-'),
-        )?.sourceGroupKey;
+        const driveGroupKeys = Array.from(
+          new Set(
+            activeSeries.items
+              .map((it) => it.sourceGroupKey)
+              .filter((k): k is string => Boolean(k && k.startsWith('gdrive-folder-'))),
+          ),
+        );
         return (
           <SeriesModal
             series={activeSeries}
@@ -3946,10 +3996,29 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             availableImageFiles={availableImageFiles}
             onSaveMeta={(meta) => handleSaveSeriesMeta(activeSeries.key, meta)}
             onRefreshDriveFolder={
-              driveGroupKey ? () => handleRefreshDriveFolder(driveGroupKey) : undefined
+              driveGroupKeys.length > 0
+                ? () => handleRefreshDriveFolder(driveGroupKeys)
+                : undefined
             }
-            refreshingDrive={Boolean(driveGroupKey && refreshingDriveKey === driveGroupKey)}
-            refreshMessage={driveGroupKey ? driveRefreshMsg : null}
+            refreshingDrive={Boolean(
+              driveGroupKeys.length > 0 && refreshingDriveKey === driveGroupKeys[0],
+            )}
+            refreshMessage={driveGroupKeys.length > 0 ? driveRefreshMsg : null}
+            onDeleteItem={async (item) => {
+              const ok = await handleDeleteFile(item.id);
+              if (ok && activeSeries.items.length <= 1) {
+                setActiveSeriesKey(null);
+                setDriveRefreshMsg(null);
+              }
+              return ok;
+            }}
+            onDeleteSeries={async (items) => {
+              const remaining = await handleDeleteFilesBatch(items.map((it) => it.id));
+              if (remaining.length === 0) {
+                setActiveSeriesKey(null);
+                setDriveRefreshMsg(null);
+              }
+            }}
             onClose={() => {
               setActiveSeriesKey(null);
               setDriveRefreshMsg(null);

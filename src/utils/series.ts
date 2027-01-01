@@ -134,6 +134,20 @@ function removeNoiseTags(name: string): string {
     .trim();
 }
 
+function stripSeasonTokens(title: string): string {
+  return cleanDisplayTitle(
+    removeNoiseTags(
+      title
+        .replace(/[_]+/g, ' ')
+        // Strip season markers including OCR/typo "SO 1", "SO1", "S0 1", "S 01", "Saison 1", "Season 2"
+        .replace(/\b(?:saison|season)\s*[0o]?\s*\d{1,2}\b/gi, ' ')
+        .replace(/\bs[0o]\s*\d{1,2}\b/gi, ' ')
+        .replace(/\bs\s+\d{1,2}\b/gi, ' ')
+        .replace(/\bs\d{1,2}\b(?!\s*e\d)/gi, ' '),
+    ),
+  );
+}
+
 function stripTrailingDecorativeMarks(text: string): string {
   // Only strip trailing non-ASCII decorative characters (e.g. "神", emojis, stars)
   // when the title itself already contains Latin letters or digits.
@@ -150,6 +164,11 @@ function pickBetterDisplayTitle(current: string, candidate: string): string {
     const capitalizedWords = words.filter((w) => /^[A-ZÀ-ÖØ-Þ]/.test(w)).length;
     if (words.length > 0) {
       score += (capitalizedWords / words.length) * 10;
+    }
+    // Prefer natural casing ("Redo of Healer") over ALL CAPS ("REDO OF HEALER")
+    const letters = t.replace(/[^a-zA-ZÀ-ÖØ-öø-ÿ]/g, '');
+    if (letters.length >= 4 && letters === letters.toUpperCase()) {
+      score -= 6;
     }
     // Slight preference for canonical "The ..." form over dropped-article form
     if (/^(the|le|la|les)\b/i.test(t)) score += 1.5;
@@ -260,19 +279,19 @@ function parseNameCore(originalName: string, folder: string): ParsedSeriesInfo {
     regex: RegExp;
     kind: 'se' | 'es' | 'oav' | 'ep' | 'ch' | 'tome' | 'vol' | 'part' | 'num';
   }> = [
-    // S01E02, S1 E2, S01E02VF
+    // S01E02, SO1E02, S1 E2, S01E02VF
     {
-      regex: /^(.*?)(?:[\s\-–—._:|]+)?\bs(?:aison|eason)?\s*0*(\d{1,2})\s*[-._\s]*e(?:p(?:isode)?)?\s*0*(\d{1,4})(?:\b|vf|vostfr|[^0-9])/i,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\bs(?:aison|eason)?\s*[0o]?\s*(\d{1,2})\s*[-._\s]*e(?:p(?:isode)?)?\s*0*(\d{1,4})(?:\b|vf|vostfr|[^0-9])/i,
       kind: 'se',
     },
     // E01 S1, E2 S2, E3 S2VF, Ép 4 Saison 2
     {
-      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:[eé]pisodes?|[eé]ps?|eps?|e)\s*\.?\s*0*(\d{1,4})\s*[-._\s]+\bs(?:aison|eason)?\s*0*(\d{1,2})(?:\b|vf|vostfr|[^0-9])/i,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:[eé]pisodes?|[eé]ps?|eps?|e)\s*\.?\s*0*(\d{1,4})\s*[-._\s]+\bs(?:aison|eason)?\s*[0o]?\s*(\d{1,2})(?:\b|vf|vostfr|[^0-9])/i,
       kind: 'es',
     },
-    // S02 OAV / S01 OVA / S02 Special / S01 Film
+    // S02 OAV / SO1 OAV / S01 OVA / S02 Special / S01 Film
     {
-      regex: /^(.*?)(?:[\s\-–—._:|]+)?\bs(?:aison|eason)?\s*0*(\d{1,2})\s*[-._\s]+\b(oav|ova|sp[eé]cial|film|movie)\b/i,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\bs(?:aison|eason)?\s*[0o]?\s*(\d{1,2})\s*[-._\s]+\b(oav|ova|sp[eé]cial|film|movie)\b/i,
       kind: 'oav',
     },
     // ep 1, épisode 2, épisodes 2, ep.03
@@ -372,12 +391,13 @@ function parseNameCore(originalName: string, folder: string): ParsedSeriesInfo {
       continue;
     }
 
-    const normTitle = normalizeKey(rawTitle);
+    const cleanedRawTitle = stripSeasonTokens(rawTitle) || rawTitle;
+    const normTitle = normalizeKey(cleanedRawTitle);
     if (!normTitle) continue;
 
     return {
       seriesKey: normTitle,
-      seriesTitle: rawTitle,
+      seriesTitle: cleanedRawTitle,
       seasonNumber,
       episodeNumber,
       episodeLabel,
@@ -385,7 +405,7 @@ function parseNameCore(originalName: string, folder: string): ParsedSeriesInfo {
     };
   }
 
-  const fallbackTitle = cleanDisplayTitle(base) || originalName;
+  const fallbackTitle = stripSeasonTokens(cleanDisplayTitle(base) || originalName) || cleanDisplayTitle(base) || originalName;
   return {
     seriesKey: normalizeKey(fallbackTitle) || normalizeKey(originalName) || originalName.toLowerCase(),
     seriesTitle: fallbackTitle,
@@ -518,20 +538,31 @@ function buildReconciledGroupMap<T extends SeriesCapableItem>(files: T[]) {
     }
   >();
 
+  // Pass 2: group by canonical series fingerprint when available so
+  // e.g. "REDO OF HEALER SO 1" (5 ep.) and "Redo of Healer" (7 ep.) merge into one card,
+  // while keeping items from the same Drive folder link together even for bare filenames.
   for (const entry of parsedEntries) {
     const itemFolder = entry.file.folder || 'Général';
+    const isExplicit = Boolean(entry.file.sourceGroupKey);
+    const rawExplicitTitle = entry.file.sourceGroupTitle?.trim() || (itemFolder !== 'Général' ? itemFolder : '');
+    const cleanedExplicitTitle = rawExplicitTitle ? stripSeasonTokens(rawExplicitTitle) : '';
+    const explicitNorm = cleanedExplicitTitle ? normalizeKey(cleanedExplicitTitle) : '';
+
     let key: string;
     let groupSeriesKey: string;
     let displayTitle: string;
-    const isExplicit = Boolean(entry.file.sourceGroupKey);
 
     if (isExplicit && entry.file.sourceGroupKey) {
-      // Every item imported from the same Google Drive folder link ALWAYS stays together
-      key = `${entry.adultScope}::grp::${entry.file.sourceGroupKey}`;
-      groupSeriesKey = entry.file.sourceGroupKey;
-      displayTitle =
-        entry.file.sourceGroupTitle?.trim() ||
-        (itemFolder !== 'Général' ? itemFolder : entry.parsed.seriesTitle);
+      if (explicitNorm && !/^(episodes?|chapitres?|general|sans titre|nouveau dossier)$/i.test(explicitNorm)) {
+        const fp = tokenFingerprint(explicitNorm);
+        groupSeriesKey = fp;
+        key = `${entry.adultScope}::${fp}`;
+        displayTitle = cleanedExplicitTitle || rawExplicitTitle;
+      } else {
+        key = `${entry.adultScope}::grp::${entry.file.sourceGroupKey}`;
+        groupSeriesKey = entry.file.sourceGroupKey;
+        displayTitle = rawExplicitTitle || entry.parsed.seriesTitle;
+      }
     } else {
       const reconciledSeriesKey = resolveBaseKeyForSeries(
         entry.parsed.seriesKey,
@@ -549,10 +580,8 @@ function buildReconciledGroupMap<T extends SeriesCapableItem>(files: T[]) {
       if (existing.folder === 'Général' && itemFolder !== 'Général') {
         existing.folder = itemFolder;
       }
-      if (!existing.hasExplicitGroup && !isExplicit) {
+      if (displayTitle) {
         existing.title = pickBetterDisplayTitle(existing.title, displayTitle);
-      } else if (entry.file.sourceGroupTitle?.trim()) {
-        existing.title = entry.file.sourceGroupTitle.trim();
       }
     } else {
       map.set(key, {

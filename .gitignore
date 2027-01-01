@@ -7,3 +7,4 @@ vault_data/
 *.log
 .env*
 !.env.example
+public/assets/aistudio/

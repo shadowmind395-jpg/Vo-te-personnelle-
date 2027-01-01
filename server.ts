@@ -4279,6 +4279,98 @@ async function startServer() {
     res.json({ deleted: true, storage: computeSharedStorageSummary() });
   });
 
+  app.post(
+    '/api/vault/files/bulk-delete',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res) => {
+      await syncStoreFromS3(true);
+      const uid = req.authUid!;
+      const rawIds = Array.isArray(req.body?.fileIds) ? req.body.fileIds : [];
+      const uniqueIds = Array.from(
+        new Set(rawIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)),
+      ).slice(0, 500);
+
+      if (uniqueIds.length === 0) {
+        res.status(400).json({ error: 'Aucun élément sélectionné.' });
+        return;
+      }
+
+      const idSet = new Set(uniqueIds);
+      const removed: StoredFileRecord[] = [];
+      const kept: StoredFileRecord[] = [];
+      for (const file of store.files) {
+        if (file.ownerUid === uid && idSet.has(file.id)) {
+          removed.push(file);
+        } else {
+          kept.push(file);
+        }
+      }
+
+      if (removed.length === 0) {
+        res.status(404).json({ error: 'Aucun fichier correspondant trouvé.' });
+        return;
+      }
+
+      const removedIds = new Set(removed.map((f) => f.id));
+      const prevFiles = store.files;
+      const affectedShares: Array<{ share: StoredShareRecord; prevFileIds: string[] }> = [];
+      store.files = kept;
+      for (const share of store.shares) {
+        if (share.ownerUid === uid && share.fileIds.some((id) => removedIds.has(id))) {
+          affectedShares.push({ share, prevFileIds: [...share.fileIds] });
+          share.fileIds = share.fileIds.filter((id) => !removedIds.has(id));
+        }
+      }
+
+      try {
+        await persistStore();
+      } catch {
+        store.files = prevFiles;
+        for (const entry of affectedShares) {
+          entry.share.fileIds = entry.prevFileIds;
+        }
+        res.status(502).json({
+          error: 'Impossible d’enregistrer la suppression sur le stockage.',
+        });
+        return;
+      }
+
+      for (const file of removed) {
+        const isExternalRecord =
+          file.sourceType === 'gdrive' || file.sourceType === 'external' || !file.blobName;
+        if (isExternalRecord) continue;
+
+        const deleteStorage = getStorageForFile(file);
+        if (deleteStorage) {
+          try {
+            await deleteStorage.client.send(
+              new DeleteObjectCommand({
+                Bucket: deleteStorage.bucket,
+                Key: resolveS3BlobKey(file.blobName),
+              }),
+            );
+          } catch {
+            // Ignore cleanup error if already missing
+          }
+        }
+        try {
+          const blobPath = resolveBlobPath(file.blobName);
+          if (fs.existsSync(blobPath)) {
+            await fs.promises.unlink(blobPath);
+          }
+        } catch {
+          // Ignore cleanup error if already missing
+        }
+      }
+
+      res.json({
+        deletedCount: removed.length,
+        deletedIds: Array.from(removedIds),
+        storage: computeSharedStorageSummary(),
+      });
+    },
+  );
+
   app.get('/api/vault/files/:fileId/content', async (req: Request, res: Response) => {
     const fileId = req.params.fileId;
     const streamTokenParam = typeof req.query.st === 'string' ? req.query.st : '';
