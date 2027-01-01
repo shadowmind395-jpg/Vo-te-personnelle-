@@ -62,6 +62,8 @@ interface StoredFileRecord {
   externalEmbedUrl?: string;
   externalDownloadUrl?: string;
   previewKindOverride?: PreviewKind;
+  sourceGroupKey?: string;
+  sourceGroupTitle?: string;
 }
 
 interface StoredShareRecord {
@@ -1458,10 +1460,16 @@ function normalizeExternalFields(file: StoredFileRecord): {
   externalUrl?: string;
   externalEmbedUrl?: string;
   externalDownloadUrl?: string;
+  sourceGroupKey?: string;
+  sourceGroupTitle?: string;
 } {
   const baseSourceType: FileSourceType = file.sourceType || 'upload';
+  const groupMeta = {
+    ...(file.sourceGroupKey ? { sourceGroupKey: file.sourceGroupKey } : {}),
+    ...(file.sourceGroupTitle ? { sourceGroupTitle: file.sourceGroupTitle } : {}),
+  };
   if (baseSourceType !== 'gdrive' && baseSourceType !== 'external') {
-    return { sourceType: baseSourceType };
+    return { sourceType: baseSourceType, ...groupMeta };
   }
   const folderId =
     extractGoogleDriveFolderId(file.externalEmbedUrl || '') ||
@@ -1472,6 +1480,7 @@ function normalizeExternalFields(file: StoredFileRecord): {
       ...(file.externalUrl ? { externalUrl: file.externalUrl } : {}),
       externalEmbedUrl: `https://drive.google.com/embeddedfolderview?id=${folderId}#list`,
       ...(file.externalDownloadUrl ? { externalDownloadUrl: file.externalDownloadUrl } : {}),
+      ...groupMeta,
     };
   }
   return {
@@ -1479,6 +1488,7 @@ function normalizeExternalFields(file: StoredFileRecord): {
     ...(file.externalUrl ? { externalUrl: file.externalUrl } : {}),
     ...(file.externalEmbedUrl ? { externalEmbedUrl: file.externalEmbedUrl } : {}),
     ...(file.externalDownloadUrl ? { externalDownloadUrl: file.externalDownloadUrl } : {}),
+    ...groupMeta,
   };
 }
 
@@ -3235,6 +3245,10 @@ async function startServer() {
               folder === 'Général'
                 ? sanitizeFolderName(rawTitle || folderTitle || 'Général')
                 : folder;
+            const rawGroupTitle = sanitizeFolderName(rawTitle || folderTitle || '');
+            const sourceGroupTitle =
+              rawGroupTitle && rawGroupTitle !== 'Général' ? rawGroupTitle : undefined;
+            const sourceGroupKey = `gdrive-folder-${driveFolderId}`;
             for (const entry of entries) {
               if (created.length >= 250) break;
               const parsedEntry = parseExternalMediaUrl(entry.url, rawKind, entry.title);
@@ -3257,6 +3271,8 @@ async function startServer() {
                   ? { externalDownloadUrl: parsedEntry.externalDownloadUrl }
                   : {}),
                 previewKindOverride: parsedEntry.previewKind,
+                sourceGroupKey,
+                ...(sourceGroupTitle ? { sourceGroupTitle } : {}),
               });
             }
             continue;
@@ -3289,6 +3305,28 @@ async function startServer() {
             continue;
           }
         } catch (err) {
+          const fallbackFolderParsed = parseExternalMediaUrl(rawUrl, rawKind, rawTitle);
+          if (fallbackFolderParsed) {
+            created.push({
+              id: crypto.randomUUID(),
+              ownerUid: uid,
+              originalName: sanitizeFileName(
+                rawTitle || fallbackFolderParsed.defaultTitle,
+              ),
+              mimeType: fallbackFolderParsed.mimeType,
+              size: 0,
+              category: fallbackFolderParsed.category,
+              folder,
+              blobName: '',
+              createdAt: new Date(nowMs + created.length).toISOString(),
+              isAdult: isAdultFlag,
+              sourceType: fallbackFolderParsed.sourceType,
+              externalUrl: fallbackFolderParsed.externalUrl,
+              externalEmbedUrl: fallbackFolderParsed.externalEmbedUrl,
+              previewKindOverride: fallbackFolderParsed.previewKind,
+            });
+            continue;
+          }
           errors.push(
             err instanceof Error
               ? err.message

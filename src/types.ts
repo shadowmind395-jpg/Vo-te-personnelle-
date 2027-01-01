@@ -51,6 +51,8 @@ export interface VaultFile {
   externalUrl?: string;
   externalEmbedUrl?: string;
   externalDownloadUrl?: string;
+  sourceGroupKey?: string;
+  sourceGroupTitle?: string;
 }
 
 export interface ShareLink {
@@ -106,6 +108,8 @@ export interface SharedFileItem {
   externalUrl?: string;
   externalEmbedUrl?: string;
   externalDownloadUrl?: string;
+  sourceGroupKey?: string;
+  sourceGroupTitle?: string;
 }
 
 export interface StorageSummary {

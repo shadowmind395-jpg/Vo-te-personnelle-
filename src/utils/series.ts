@@ -10,6 +10,8 @@ export interface SeriesCapableItem {
   previewKind: PreviewKind;
   isAdult?: boolean;
   isLockedAdult?: boolean;
+  sourceGroupKey?: string;
+  sourceGroupTitle?: string;
 }
 
 export interface ParsedSeriesInfo {
@@ -46,6 +48,30 @@ export interface AdjacentEpisodes<T extends SeriesCapableItem = SeriesCapableIte
   next: T | null;
 }
 
+const STOPWORDS = new Set([
+  'the',
+  'of',
+  'a',
+  'an',
+  'and',
+  'to',
+  'in',
+  'for',
+  'on',
+  'le',
+  'la',
+  'les',
+  'de',
+  'du',
+  'des',
+  'd',
+  'l',
+  'un',
+  'une',
+  'et',
+  'en',
+]);
+
 function stripExtension(filename: string): string {
   let name = filename
     .normalize('NFC')
@@ -70,7 +96,8 @@ function stripExtension(filename: string): string {
 function cleanDisplayTitle(raw: string): string {
   return raw
     .replace(/[_]+/g, ' ')
-    .replace(/\s*[-–—:|.,]+\s*$/g, '')
+    .replace(/^[\s\-–—:|.,_]+/g, '')
+    .replace(/[\s\-–—:|.,_]+$/g, '')
     .replace(/\s*\(\s*\)\s*/g, ' ')
     .replace(/\s*\[\s*\]\s*/g, ' ')
     .replace(/\s{2,}/g, ' ')
@@ -86,34 +113,152 @@ function normalizeKey(raw: string): string {
     .trim();
 }
 
+function tokenFingerprint(seriesKey: string): string {
+  const tokens = seriesKey.split(' ').filter(Boolean);
+  const meaningful = tokens.filter((t) => !STOPWORDS.has(t));
+  // Only build an order-independent fingerprint when at least 2 meaningful words exist
+  // (avoids merging unrelated short 1-word titles).
+  if (meaningful.length < 2) {
+    return seriesKey;
+  }
+  return Array.from(new Set(meaningful)).sort().join(' ');
+}
+
 function removeNoiseTags(name: string): string {
   return name
     .replace(
-      /\b(1080p|720p|480p|2160p|4k|x264|x265|hevc|aac|flac|webrip|web-dl|bluray|bdrip|hdrip|vostfr|vf|sub|multi|raw|hd|fhd|scan|scans|copie|copy|repack|fixed|v\d+)\b/gi,
+      /\b(1080p|720p|480p|2160p|4k|x264|x265|hevc|aac|flac|webrip|web-dl|bluray|bdrip|hdrip|vostfr|vf|sub|multi|raw|hd|fhd|scan|scans|copie|copy|repack|fixed|fin|final|https|v\d+)\b/gi,
       ' ',
     )
     .replace(/\s{2,}/g, ' ')
     .trim();
 }
 
+function stripTrailingDecorativeMarks(text: string): string {
+  // Only strip trailing non-ASCII decorative characters (e.g. "神", emojis, stars)
+  // when the title itself already contains Latin letters or digits.
+  if (!/[a-zA-Z0-9]/.test(text)) return text;
+  return text
+    .replace(/[\s\-–—._:|]+[^\x00-\x7F\u00C0-\u024F\s\-–—._:|()\[\]]+\s*$/gu, '')
+    .trim();
+}
+
+function pickBetterDisplayTitle(current: string, candidate: string): string {
+  const scoreTitle = (t: string) => {
+    let score = 0;
+    const words = t.split(/\s+/).filter(Boolean);
+    const capitalizedWords = words.filter((w) => /^[A-ZÀ-ÖØ-Þ]/.test(w)).length;
+    if (words.length > 0) {
+      score += (capitalizedWords / words.length) * 10;
+    }
+    // Slight preference for canonical "The ..." form over dropped-article form
+    if (/^(the|le|la|les)\b/i.test(t)) score += 1.5;
+    // Penalize trailing digits or non-latin noise
+    if (/\d+$/.test(t)) score -= 5;
+    if (/[^\x00-\x7F\u00C0-\u024F]/.test(t)) score -= 3;
+    return score;
+  };
+  return scoreTitle(candidate) > scoreTitle(current) ? candidate : current;
+}
+
 /**
- * Extracts a series name and episode/chapter number from filenames such as:
+ * Extracts a series name and episode/chapter number (or range) from filenames such as:
  * - "Solo Leveling ep 01.mp4"
  * - "Solo_Leveling_S01E03_VOSTFR.mp4"
- * - "Moi quand je me réincarne en slime - 02.mp4"
+ * - "Dan Machi S02 OAV VF .mp4"
+ * - "The_Druid_of_Seoul_Station_chapitres_71_80_神.zip"
+ * - "The Druid of Seoul Station chap 175-176.cbz"
+ * - "_The_Druid_of_Seoul_Station 90_92_神.zip"
+ * - "Seoul Station Druid 103 - 125.cbz"
  * - "Omniscient Reader Chapitre 12.cbz"
- * - "One Piece Ch. 1054.pdf"
  * - "Berserk Tome 3.pdf"
- * - "Dandadan #04.mp4"
- * - "Naruto (5).mp4"
  */
 export function parseSeriesInfo(originalName: string, folder: string): ParsedSeriesInfo {
-  const base = removeNoiseTags(stripExtension(originalName).replace(/[_]+/g, ' '));
+  const withoutExt = stripExtension(originalName);
   const cleanFolder = folder && folder !== 'Général' ? folder.trim() : '';
 
+  // Keep a separator-aware version first so "90_92" and "71_80" are recognized as ranges
+  const rawWithSeps = stripTrailingDecorativeMarks(
+    removeNoiseTags(withoutExt.replace(/^[\s_]+/, '')),
+  );
+  const base = stripTrailingDecorativeMarks(
+    removeNoiseTags(withoutExt.replace(/[_]+/g, ' ')),
+  );
+
+  // 1) Explicit range WITH chapter/episode keyword on separator-aware text or normalized text
+  const rangePatterns: Array<{
+    text: string;
+    regex: RegExp;
+    kind: 'ch' | 'ep' | 'tome' | 'vol' | 'part' | 'num';
+  }> = [
+    {
+      text: base,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:chapitres?|chaps?|chapters?|ch)\s*\.?\s*0*(\d{1,4})(?:\s*(?:[-–—à]|to)\s*|\s+)0*(\d{1,4})(?:\b|[^0-9])/i,
+      kind: 'ch',
+    },
+    {
+      text: base,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:[eé]pisodes?|[eé]ps?|eps?)\s*\.?\s*0*(\d{1,4})(?:\s*(?:[-–—à]|to)\s*|\s+)0*(\d{1,4})(?:\b|[^0-9])/i,
+      kind: 'ep',
+    },
+    {
+      text: base,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\btomes?\s*\.?\s*0*(\d{1,4})(?:\s*(?:[-–—à]|to)\s*|\s+)0*(\d{1,4})(?:\b|[^0-9])/i,
+      kind: 'tome',
+    },
+    {
+      text: base,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:volumes?|vols?)\s*\.?\s*0*(\d{1,4})(?:\s*(?:[-–—à]|to)\s*|\s+)0*(\d{1,4})(?:\b|[^0-9])/i,
+      kind: 'vol',
+    },
+    {
+      text: rawWithSeps,
+      regex: /^(.*?)[\s\-–—._:|]+0*(\d{1,4})\s*[-–—_]\s*0*(\d{1,4})(?:\s*[\(\[][^)\]]*[\)\]])*\s*$/i,
+      kind: 'num',
+    },
+  ];
+
+  for (const rp of rangePatterns) {
+    const match = rp.text.match(rp.regex);
+    if (!match) continue;
+    let rawTitle = cleanDisplayTitle(match[1] || '');
+    const startNum = parseInt(match[2], 10);
+    const endNum = parseInt(match[3], 10);
+    if (
+      Number.isNaN(startNum) ||
+      Number.isNaN(endNum) ||
+      endNum <= startNum ||
+      endNum - startNum > 200
+    ) {
+      continue;
+    }
+    if (!rawTitle && cleanFolder) rawTitle = cleanFolder;
+    if (!rawTitle) continue;
+    const normTitle = normalizeKey(rawTitle);
+    if (!normTitle) continue;
+
+    let prefix = 'Ch.';
+    if (rp.kind === 'ep') prefix = 'Ép.';
+    else if (rp.kind === 'tome') prefix = 'Tome';
+    else if (rp.kind === 'vol') prefix = 'Vol.';
+    else if (rp.kind === 'num') {
+      prefix = /\.(mp4|mkv|webm|mov|m4v|avi)$/i.test(originalName) ? 'Ép.' : 'Ch.';
+    }
+
+    return {
+      seriesKey: normTitle,
+      seriesTitle: rawTitle,
+      seasonNumber: null,
+      episodeNumber: startNum,
+      episodeLabel: `${prefix} ${startNum}-${endNum}`,
+      hasExplicitEpisode: true,
+    };
+  }
+
+  // 2) Standard single-episode / single-chapter / season+special patterns
   const patterns: Array<{
     regex: RegExp;
-    kind: 'se' | 'es' | 'ep' | 'ch' | 'tome' | 'vol' | 'part' | 'num';
+    kind: 'se' | 'es' | 'oav' | 'ep' | 'ch' | 'tome' | 'vol' | 'part' | 'num';
   }> = [
     // S01E02, S1 E2, S01E02VF
     {
@@ -122,12 +267,17 @@ export function parseSeriesInfo(originalName: string, folder: string): ParsedSer
     },
     // E01 S1, E2 S2, E3 S2VF, Ép 4 Saison 2
     {
-      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:[eé]pisode|[eé]p|ep|e)\s*\.?\s*0*(\d{1,4})\s*[-._\s]+\bs(?:aison|eason)?\s*0*(\d{1,2})(?:\b|vf|vostfr|[^0-9])/i,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:[eé]pisodes?|[eé]ps?|eps?|e)\s*\.?\s*0*(\d{1,4})\s*[-._\s]+\bs(?:aison|eason)?\s*0*(\d{1,2})(?:\b|vf|vostfr|[^0-9])/i,
       kind: 'es',
     },
-    // ep 1, épisode 2, ep.03, E04
+    // S02 OAV / S01 OVA / S02 Special / S01 Film
     {
-      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:[eé]pisode|[eé]p|ep)\s*\.?\s*0*(\d{1,4})(?:\b|[^0-9])/i,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\bs(?:aison|eason)?\s*0*(\d{1,2})\s*[-._\s]+\b(oav|ova|sp[eé]cial|film|movie)\b/i,
+      kind: 'oav',
+    },
+    // ep 1, épisode 2, épisodes 2, ep.03
+    {
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:[eé]pisodes?|[eé]ps?|eps?)\s*\.?\s*0*(\d{1,4})(?:\b|[^0-9])/i,
       kind: 'ep',
     },
     // Single letter E01 preceded by separator (avoid matching words ending with e)
@@ -135,24 +285,24 @@ export function parseSeriesInfo(originalName: string, folder: string): ParsedSer
       regex: /^(.*?)[\s\-–—._:|]+e0*(\d{1,4})(?:\s|$|[\-–—._:|\(\[])/i,
       kind: 'ep',
     },
-    // chapitre 12, chap. 5, ch 03
+    // chapitre 12, chapitres 102, chap. 5, ch 03, chapters 4
     {
-      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:chapitre|chap|chapter|ch)\s*\.?\s*0*(\d{1,4})(?:[.,]\d+)?(?:\b|[^0-9])/i,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:chapitres?|chaps?|chapters?|ch)\s*\.?\s*0*(\d{1,4})(?:[.,]\d+)?(?:\b|[^0-9])/i,
       kind: 'ch',
     },
-    // tome 2
+    // tome 2, tomes 2
     {
-      regex: /^(.*?)(?:[\s\-–—._:|]+)?\btome\s*\.?\s*0*(\d{1,4})(?:\b|[^0-9])/i,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\btomes?\s*\.?\s*0*(\d{1,4})(?:\b|[^0-9])/i,
       kind: 'tome',
     },
-    // vol 1, volume 2
+    // vol 1, volume 2, volumes 2
     {
-      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:volume|vol)\s*\.?\s*0*(\d{1,4})(?:\b|[^0-9])/i,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:volumes?|vols?)\s*\.?\s*0*(\d{1,4})(?:\b|[^0-9])/i,
       kind: 'vol',
     },
-    // partie 2, part 2
+    // partie 2, part 2, parties 2
     {
-      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:partie|part|pt)\s*\.?\s*0*(\d{1,4})(?:\b|[^0-9])/i,
+      regex: /^(.*?)(?:[\s\-–—._:|]+)?\b(?:parties?|parts?|pt)\s*\.?\s*0*(\d{1,4})(?:\b|[^0-9])/i,
       kind: 'part',
     },
     // #04
@@ -179,15 +329,28 @@ export function parseSeriesInfo(originalName: string, folder: string): ParsedSer
     let rawTitle = cleanDisplayTitle(match[1] || '');
     let seasonNumber: number | null = null;
     let episodeNumber: number | null = null;
+    let episodeLabel = '';
 
     if (p.kind === 'se') {
       seasonNumber = parseInt(match[2], 10);
       episodeNumber = parseInt(match[3], 10);
+      episodeLabel = `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`;
     } else if (p.kind === 'es') {
       episodeNumber = parseInt(match[2], 10);
       seasonNumber = parseInt(match[3], 10);
+      episodeLabel = `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`;
+    } else if (p.kind === 'oav') {
+      seasonNumber = parseInt(match[2], 10);
+      const tag = match[3].toUpperCase().replace('É', 'E');
+      episodeNumber = 9000;
+      episodeLabel = `S${String(seasonNumber).padStart(2, '0')} ${tag}`;
     } else {
       episodeNumber = parseInt(match[2], 10);
+      if (p.kind === 'ch') episodeLabel = `Ch. ${episodeNumber}`;
+      else if (p.kind === 'tome') episodeLabel = `Tome ${episodeNumber}`;
+      else if (p.kind === 'vol') episodeLabel = `Vol. ${episodeNumber}`;
+      else if (p.kind === 'part') episodeLabel = `Part. ${episodeNumber}`;
+      else episodeLabel = `Ép. ${episodeNumber}`;
     }
 
     // Avoid mistaking standalone years like "2026" at the end of a title
@@ -207,19 +370,6 @@ export function parseSeriesInfo(originalName: string, folder: string): ParsedSer
 
     if (!rawTitle || episodeNumber === null || Number.isNaN(episodeNumber)) {
       continue;
-    }
-
-    let episodeLabel = `Ép. ${episodeNumber}`;
-    if ((p.kind === 'se' || p.kind === 'es') && seasonNumber !== null) {
-      episodeLabel = `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`;
-    } else if (p.kind === 'ch') {
-      episodeLabel = `Ch. ${episodeNumber}`;
-    } else if (p.kind === 'tome') {
-      episodeLabel = `Tome ${episodeNumber}`;
-    } else if (p.kind === 'vol') {
-      episodeLabel = `Vol. ${episodeNumber}`;
-    } else if (p.kind === 'part') {
-      episodeLabel = `Part. ${episodeNumber}`;
     }
 
     const normTitle = normalizeKey(rawTitle);
@@ -248,7 +398,10 @@ export function parseSeriesInfo(originalName: string, folder: string): ParsedSer
 
 function buildGroupId(item: SeriesCapableItem, parsed: ParsedSeriesInfo): string {
   const adultScope = item.isAdult ? '18+' : 'std';
-  return `${adultScope}::${parsed.seriesKey}`;
+  if (item.sourceGroupKey) {
+    return `${adultScope}::grp::${item.sourceGroupKey}`;
+  }
+  return `${adultScope}::${tokenFingerprint(parsed.seriesKey)}`;
 }
 
 function resolveBaseKeyForSeries(
@@ -277,15 +430,24 @@ function resolveBaseKeyForSeries(
 }
 
 function buildReconciledGroupMap<T extends SeriesCapableItem>(files: T[]) {
-  const parsedEntries = files.map((file) => ({
-    file,
-    parsed: parseSeriesInfo(file.originalName, file.folder),
-    adultScope: file.isAdult ? '18+' : 'std',
-  }));
+  const parsedEntries = files.map((file) => {
+    const parsed = parseSeriesInfo(file.originalName, file.folder);
+    const adultScope = file.isAdult ? '18+' : 'std';
+    return {
+      file,
+      parsed,
+      adultScope,
+      fingerprint: tokenFingerprint(parsed.seriesKey),
+    };
+  });
 
+  // Pass 1: collect exact keys for non-explicit-group items so trailing-number variants fold in
   const rawKeys = new Set<string>();
   for (const entry of parsedEntries) {
-    rawKeys.add(`${entry.adultScope}::${entry.parsed.seriesKey}`);
+    if (!entry.file.sourceGroupKey) {
+      rawKeys.add(`${entry.adultScope}::${entry.parsed.seriesKey}`);
+      rawKeys.add(`${entry.adultScope}::${entry.fingerprint}`);
+    }
   }
 
   const map = new Map<
@@ -295,39 +457,54 @@ function buildReconciledGroupMap<T extends SeriesCapableItem>(files: T[]) {
       seriesKey: string;
       folder: string;
       isAdult: boolean;
+      hasExplicitGroup: boolean;
       items: T[];
     }
   >();
 
   for (const entry of parsedEntries) {
-    const reconciledSeriesKey = resolveBaseKeyForSeries(
-      entry.parsed.seriesKey,
-      entry.adultScope,
-      rawKeys,
-    );
-    const key = `${entry.adultScope}::${reconciledSeriesKey}`;
-    const existing = map.get(key);
     const itemFolder = entry.file.folder || 'Général';
+    let key: string;
+    let groupSeriesKey: string;
+    let displayTitle: string;
+    const isExplicit = Boolean(entry.file.sourceGroupKey);
 
+    if (isExplicit && entry.file.sourceGroupKey) {
+      // Every item imported from the same Google Drive folder link ALWAYS stays together
+      key = `${entry.adultScope}::grp::${entry.file.sourceGroupKey}`;
+      groupSeriesKey = entry.file.sourceGroupKey;
+      displayTitle =
+        entry.file.sourceGroupTitle?.trim() ||
+        (itemFolder !== 'Général' ? itemFolder : entry.parsed.seriesTitle);
+    } else {
+      const reconciledSeriesKey = resolveBaseKeyForSeries(
+        entry.parsed.seriesKey,
+        entry.adultScope,
+        rawKeys,
+      );
+      groupSeriesKey = tokenFingerprint(reconciledSeriesKey);
+      key = `${entry.adultScope}::${groupSeriesKey}`;
+      displayTitle = entry.parsed.seriesTitle;
+    }
+
+    const existing = map.get(key);
     if (existing) {
       existing.items.push(entry.file);
-      // Prefer a non-"Général" folder label when merging items across folders
       if (existing.folder === 'Général' && itemFolder !== 'Général') {
         existing.folder = itemFolder;
       }
-      // Prefer the base title (shorter / without trailing chapter digits) if merged
-      if (
-        reconciledSeriesKey === entry.parsed.seriesKey &&
-        existing.title.length > entry.parsed.seriesTitle.length
-      ) {
-        existing.title = entry.parsed.seriesTitle;
+      if (!existing.hasExplicitGroup && !isExplicit) {
+        existing.title = pickBetterDisplayTitle(existing.title, displayTitle);
+      } else if (entry.file.sourceGroupTitle?.trim()) {
+        existing.title = entry.file.sourceGroupTitle.trim();
       }
     } else {
       map.set(key, {
-        title: entry.parsed.seriesTitle,
-        seriesKey: reconciledSeriesKey,
+        title: displayTitle,
+        seriesKey: groupSeriesKey,
         folder: itemFolder,
         isAdult: Boolean(entry.file.isAdult),
+        hasExplicitGroup: isExplicit,
         items: [entry.file],
       });
     }
