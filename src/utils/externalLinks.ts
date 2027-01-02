@@ -65,7 +65,7 @@ export function resolveItemPreviewUrls(
   rawProxyUrl: string;
 } {
   if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
-    const inline = file.externalEmbedUrl || file.externalUrl || '';
+    const inline = file.externalEmbedUrl || file.externalUrl || baseApiUrl;
     const isGdrive = file.sourceType === 'gdrive';
     const sep = baseApiUrl.includes('?') ? '&' : '?';
     return {

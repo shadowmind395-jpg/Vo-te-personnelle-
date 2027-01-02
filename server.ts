@@ -124,6 +124,7 @@ interface OwnerSettings {
   publicCatalogTitle?: string;
   publicOpenAccess?: boolean;
   publicOpenAccessVersion?: number;
+  videoProxyCapGb?: number;
 }
 
 interface VaultStore {
@@ -132,9 +133,14 @@ interface VaultStore {
   ownerSettings: Record<string, OwnerSettings>;
   analytics?: AnalyticsStore;
   reports?: BrokenFileReport[];
+  videoProxyUsage?: Record<string, Record<string, number>>;
   brandName?: string;
   publicRelayUrl?: string;
 }
+
+const DEFAULT_VIDEO_PROXY_CAP_GB = 60;
+const MAX_VIDEO_PROXY_CAP_GB = 90;
+const VIDEO_PROXY_FLUSH_BYTES = 100 * 1024 * 1024; // Flush to Tigris every 100 MiB or 5 minutes
 
 const DEFAULT_BRAND_NAME = 'MythosPanel';
 const DEFAULT_PUBLIC_RELAY_URL = 'https://vo-te-personnelle.vercel.app';
@@ -594,6 +600,10 @@ function parseStorePayload(raw: string): VaultStore {
             }
           : { totalVisits: 0, dailyVisits: {}, dailyUniqueHashes: {} },
       reports: Array.isArray(parsed.reports) ? parsed.reports : [],
+      videoProxyUsage:
+        parsed.videoProxyUsage && typeof parsed.videoProxyUsage === 'object'
+          ? parsed.videoProxyUsage
+          : {},
       brandName: typeof parsed.brandName === 'string' ? parsed.brandName : undefined,
       publicRelayUrl: typeof parsed.publicRelayUrl === 'string' ? parsed.publicRelayUrl : undefined,
     };
@@ -642,6 +652,103 @@ function isAntiCaptureEnabled(ownerUid: string): boolean {
 
 function isPublicOpenAccessEnabled(ownerUid: string): boolean {
   return store.ownerSettings?.[ownerUid]?.publicOpenAccess !== false;
+}
+
+let pendingVideoProxyBytes = 0;
+let videoProxyFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function getServerInstanceKey(): string {
+  const raw =
+    process.env.RENDER_SERVICE_ID ||
+    process.env.RENDER_EXTERNAL_HOSTNAME ||
+    process.env.HOSTNAME ||
+    'default';
+  return raw.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'default';
+}
+
+function getCurrentMonthKey(): string {
+  return new Date().toISOString().slice(0, 7);
+}
+
+function normalizeVideoProxyCapGb(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_VIDEO_PROXY_CAP_GB;
+  }
+  return Math.max(0, Math.min(MAX_VIDEO_PROXY_CAP_GB, Math.round(raw)));
+}
+
+function getOwnerVideoProxyCapGb(ownerUid: string): number {
+  const raw = store.ownerSettings?.[ownerUid]?.videoProxyCapGb;
+  return raw === undefined ? DEFAULT_VIDEO_PROXY_CAP_GB : normalizeVideoProxyCapGb(raw);
+}
+
+function getVideoProxyUsedBytes(): number {
+  const month = getCurrentMonthKey();
+  const serverKey = getServerInstanceKey();
+  const raw = store.videoProxyUsage?.[month]?.[serverKey];
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+function getVideoProxyStatus(ownerUid?: string) {
+  const month = getCurrentMonthKey();
+  const serverKey = getServerInstanceKey();
+  const usedBytes = getVideoProxyUsedBytes();
+  const capGb = ownerUid ? getOwnerVideoProxyCapGb(ownerUid) : DEFAULT_VIDEO_PROXY_CAP_GB;
+  const capBytes = capGb * 1024 * 1024 * 1024;
+  return {
+    month,
+    serverKey,
+    usedBytes,
+    capGb,
+    capBytes,
+    active: capGb > 0 && usedBytes < capBytes,
+  };
+}
+
+function scheduleVideoProxyUsageFlush(immediate = false): void {
+  if (videoProxyFlushTimer) {
+    if (!immediate) return;
+    clearTimeout(videoProxyFlushTimer);
+    videoProxyFlushTimer = null;
+  }
+  const delayMs = immediate ? 1500 : 5 * 60 * 1000;
+  videoProxyFlushTimer = setTimeout(() => {
+    videoProxyFlushTimer = null;
+    if (pendingVideoProxyBytes <= 0) return;
+    pendingVideoProxyBytes = 0;
+    void persistStore().catch(() => {});
+  }, delayMs);
+}
+
+function recordVideoProxyBytes(bytes: number, capBytes: number): void {
+  if (!Number.isFinite(bytes) || bytes <= 0) return;
+  const month = getCurrentMonthKey();
+  const serverKey = getServerInstanceKey();
+  if (!store.videoProxyUsage) store.videoProxyUsage = {};
+
+  // Prune months older than the previous month to keep store.json compact
+  const prevMonthDate = new Date();
+  prevMonthDate.setUTCDate(1);
+  prevMonthDate.setUTCMonth(prevMonthDate.getUTCMonth() - 1);
+  const prevMonthKey = prevMonthDate.toISOString().slice(0, 7);
+  for (const key of Object.keys(store.videoProxyUsage)) {
+    if (key !== month && key !== prevMonthKey) {
+      delete store.videoProxyUsage[key];
+    }
+  }
+
+  if (!store.videoProxyUsage[month]) store.videoProxyUsage[month] = {};
+  const prevUsed = store.videoProxyUsage[month][serverKey] || 0;
+  const nextUsed = prevUsed + bytes;
+  store.videoProxyUsage[month][serverKey] = nextUsed;
+  pendingVideoProxyBytes += bytes;
+
+  const crossedCap = capBytes > 0 && prevUsed < capBytes && nextUsed >= capBytes;
+  if (crossedCap || pendingVideoProxyBytes >= VIDEO_PROXY_FLUSH_BYTES) {
+    scheduleVideoProxyUsageFlush(true);
+  } else {
+    scheduleVideoProxyUsageFlush(false);
+  }
 }
 
 function getOwnerDisplayName(ownerUid: string): string {
@@ -907,6 +1014,27 @@ async function syncStoreFromS3(
                   s.lastAccessAt = prev.lastAccessAt;
                 }
               }
+              const mergedUsage: Record<string, Record<string, number>> = {
+                ...(nextStore.videoProxyUsage || {}),
+              };
+              if (store.videoProxyUsage) {
+                for (const [mKey, srvMap] of Object.entries(store.videoProxyUsage)) {
+                  if (!srvMap || typeof srvMap !== 'object') continue;
+                  if (!mergedUsage[mKey]) mergedUsage[mKey] = {};
+                  for (const [sKey, val] of Object.entries(srvMap)) {
+                    const prevVal = typeof val === 'number' && Number.isFinite(val) ? val : 0;
+                    const nextVal =
+                      typeof mergedUsage[mKey][sKey] === 'number' &&
+                      Number.isFinite(mergedUsage[mKey][sKey])
+                        ? mergedUsage[mKey][sKey]
+                        : 0;
+                    if (prevVal > nextVal) {
+                      mergedUsage[mKey][sKey] = prevVal;
+                    }
+                  }
+                }
+              }
+              nextStore.videoProxyUsage = mergedUsage;
               store = nextStore;
               const tmpPath = `${DB_PATH}.${crypto.randomUUID()}.tmp`;
               await fs.promises.writeFile(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
@@ -1353,6 +1481,16 @@ function getPreviewKind(originalName: string, mimeType: string): PreviewKind {
   return 'none';
 }
 
+function isDrivePlayableNativeVideo(file: StoredFileRecord): boolean {
+  if (file.sourceType !== 'gdrive') return false;
+  if (/\.(mkv|avi)$/i.test(file.originalName)) return false;
+  const isVideoFile =
+    file.category === 'video' ||
+    /^video\//i.test(file.mimeType) ||
+    /\.(mp4|m4v|webm|mov|ogv)$/i.test(file.originalName);
+  return isVideoFile;
+}
+
 function getFilePreviewKind(file: StoredFileRecord): PreviewKind {
   if (file.sourceType === 'gdrive' || file.sourceType === 'external') {
     if (extractGoogleDriveFolderId(file.externalEmbedUrl || file.externalUrl || '')) {
@@ -1370,6 +1508,13 @@ function getFilePreviewKind(file: StoredFileRecord): PreviewKind {
           file.mimeType === 'application/vnd.comicbook+zip')
       ) {
         return 'cbz';
+      }
+      if (
+        isDriveFile &&
+        isDrivePlayableNativeVideo(file) &&
+        getVideoProxyStatus(file.ownerUid).active
+      ) {
+        return 'video';
       }
     }
     if (file.previewKindOverride) return file.previewKindOverride;
@@ -1616,6 +1761,21 @@ async function proxyGoogleDriveFileStream(
     return;
   }
 
+  const isVideoStream =
+    !forceDownload &&
+    (file.category === 'video' ||
+      /^video\//i.test(file.mimeType) ||
+      /\.(mp4|m4v|webm|mov|ogv)$/i.test(file.originalName));
+  const proxyStatus = getVideoProxyStatus(file.ownerUid);
+
+  if (isVideoStream && !proxyStatus.active) {
+    res.status(429).json({
+      error: 'Plafond mensuel du lecteur natif atteint, bascule sur le lecteur direct.',
+      quotaExceeded: true,
+    });
+    return;
+  }
+
   let upstream: globalThis.Response;
   try {
     upstream = await fetchGoogleDriveDownloadWithConfirm(
@@ -1677,6 +1837,12 @@ async function proxyGoogleDriveFileStream(
     return;
   }
   const nodeStream = Readable.fromWeb(upstream.body as never);
+  if (isVideoStream || /^video\//i.test(contentType)) {
+    nodeStream.on('data', (chunk: Buffer | Uint8Array | string) => {
+      const byteLen = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength;
+      recordVideoProxyBytes(byteLen, proxyStatus.capBytes);
+    });
+  }
   nodeStream.on('error', () => {
     if (!res.headersSent) res.status(502).end();
     else res.destroy();
@@ -2852,6 +3018,7 @@ async function startServer() {
       allowDownloads: isDownloadsAllowed(uid),
       antiCapture: isAntiCaptureEnabled(uid),
       publicOpenAccess: isPublicOpenAccessEnabled(uid),
+      videoProxyStatus: getVideoProxyStatus(uid),
       adultSettings: getOwnerAdultMeta(uid),
       brandName: getSiteBrandName(),
       publicRelayUrl: getPublicRelayUrl(),
@@ -2864,6 +3031,7 @@ async function startServer() {
     const hasAllowDownloads = req.body?.allowDownloads !== undefined;
     const hasAntiCapture = req.body?.antiCapture !== undefined;
     const hasPublicOpenAccess = req.body?.publicOpenAccess !== undefined;
+    const hasVideoProxyCapGb = req.body?.videoProxyCapGb !== undefined;
     const hasOwnerDisplayName = typeof req.body?.ownerDisplayName === 'string';
     const hasPublicCatalogTitle = typeof req.body?.publicCatalogTitle === 'string';
     const hasAdultVisibility = req.body?.adultVisibility !== undefined;
@@ -2877,6 +3045,7 @@ async function startServer() {
       !hasAllowDownloads &&
       !hasAntiCapture &&
       !hasPublicOpenAccess &&
+      !hasVideoProxyCapGb &&
       !hasOwnerDisplayName &&
       !hasPublicCatalogTitle &&
       !hasAdultVisibility &&
@@ -2946,6 +3115,16 @@ async function startServer() {
 
     if (hasPublicOpenAccess && req.body.publicOpenAccess === false && prevSettings?.publicOpenAccess !== false) {
       nextSettings.publicOpenAccessVersion = (prevSettings?.publicOpenAccessVersion ?? 1) + 1;
+    }
+    if (hasVideoProxyCapGb) {
+      if (
+        typeof req.body.videoProxyCapGb !== 'number' ||
+        !Number.isFinite(req.body.videoProxyCapGb)
+      ) {
+        res.status(400).json({ error: 'Plafond mensuel vidéo invalide.' });
+        return;
+      }
+      nextSettings.videoProxyCapGb = normalizeVideoProxyCapGb(req.body.videoProxyCapGb);
     }
     if (hasOwnerDisplayName && req.body.ownerDisplayName.trim()) {
       nextSettings.ownerDisplayName = req.body.ownerDisplayName.trim().slice(0, 80);
@@ -3026,6 +3205,7 @@ async function startServer() {
       allowDownloads: nextSettings.allowDownloads,
       antiCapture: nextSettings.antiCapture !== false,
       publicOpenAccess: nextSettings.publicOpenAccess !== false,
+      videoProxyStatus: getVideoProxyStatus(uid),
       adultSettings: getOwnerAdultMeta(uid),
       brandName: getSiteBrandName(),
       publicRelayUrl: getPublicRelayUrl(),
@@ -3071,6 +3251,7 @@ async function startServer() {
       allowDownloads: isDownloadsAllowed(uid),
       antiCapture: isAntiCaptureEnabled(uid),
       publicOpenAccess: isPublicOpenAccessEnabled(uid),
+      videoProxyStatus: getVideoProxyStatus(uid),
       adultSettings: getOwnerAdultMeta(uid),
       seriesMeta: getOwnerSeriesMeta(uid),
       brandName: getSiteBrandName(),
@@ -3826,6 +4007,7 @@ async function startServer() {
         allowDownloads: isDownloadsAllowed(uid),
         antiCapture: isAntiCaptureEnabled(uid),
         publicOpenAccess: isPublicOpenAccessEnabled(uid),
+        videoProxyCapGb: getOwnerVideoProxyCapGb(uid),
         ownerDisplayName: ownerSettings?.ownerDisplayName || undefined,
         publicCatalogTitle: ownerSettings?.publicCatalogTitle || undefined,
         adultVisibility: ownerSettings?.adultVisibility || 'visible_locked',
@@ -3932,6 +4114,10 @@ async function startServer() {
       }
       if (typeof s.publicOpenAccess === 'boolean') {
         nextSettings.publicOpenAccess = s.publicOpenAccess;
+        settingsRestored = true;
+      }
+      if (typeof s.videoProxyCapGb === 'number' && Number.isFinite(s.videoProxyCapGb)) {
+        nextSettings.videoProxyCapGb = normalizeVideoProxyCapGb(s.videoProxyCapGb);
         settingsRestored = true;
       }
       if (typeof s.ownerDisplayName === 'string' && s.ownerDisplayName.trim()) {

@@ -92,6 +92,7 @@ import type {
   StorageSummary,
   VaultFile,
   VaultProfile,
+  VideoProxyStatus,
 } from '../types';
 
 type DashboardTab = 'files' | 'media' | 'shares' | 'stats' | 'account';
@@ -204,6 +205,8 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   const [isAdminAccount, setIsAdminAccount] = useState(false);
   const [brandNameInput, setBrandNameInput] = useState('MythosPanel');
   const [publicRelayUrlInput, setPublicRelayUrlInput] = useState(DEFAULT_PUBLIC_RELAY_URL);
+  const [videoProxyStatus, setVideoProxyStatus] = useState<VideoProxyStatus | null>(null);
+  const [savingVideoProxyCap, setSavingVideoProxyCap] = useState(false);
 
   // Google Drive folder refresh & backup state
   const [refreshingDriveKey, setRefreshingDriveKey] = useState<string | null>(null);
@@ -280,6 +283,9 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       }
       if (typeof filesData.publicOpenAccess === 'boolean') {
         setPublicOpenAccessInput(filesData.publicOpenAccess);
+      }
+      if (filesData.videoProxyStatus && typeof filesData.videoProxyStatus === 'object') {
+        setVideoProxyStatus(filesData.videoProxyStatus as VideoProxyStatus);
       }
       if (filesData.adultSettings) {
         const meta = filesData.adultSettings as AdultSettingsSummary;
@@ -1053,6 +1059,61 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     }
   };
 
+  const handleUpdateVideoProxyCap = async (nextCapGb: number) => {
+    if (savingVideoProxyCap) return;
+    if (videoProxyStatus && videoProxyStatus.capGb === nextCapGb) return;
+    setSavingVideoProxyCap(true);
+    setProfileSavedMsg(null);
+    setErrorMsg(null);
+
+    try {
+      const token = await getIdToken();
+      const res = await fetch('/api/vault/settings', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ videoProxyCapGb: nextCapGb }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Erreur serveur lors de la mise à jour.');
+      }
+      if (data.videoProxyStatus && typeof data.videoProxyStatus === 'object') {
+        setVideoProxyStatus(data.videoProxyStatus as VideoProxyStatus);
+      }
+      // Refresh files list silently so previewKind reflects the new threshold immediately
+      const filesRes = await fetch('/api/vault/files', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      if (filesRes.ok) {
+        const filesData = await filesRes.json().catch(() => ({}));
+        if (Array.isArray(filesData.files)) {
+          setFiles(filesData.files);
+        }
+        if (filesData.videoProxyStatus && typeof filesData.videoProxyStatus === 'object') {
+          setVideoProxyStatus(filesData.videoProxyStatus as VideoProxyStatus);
+        }
+      }
+      setProfileSavedMsg(
+        nextCapGb === 0
+          ? 'Lecture vidéo basculée directement sur Google Drive (0 Mo serveur).'
+          : `Plafond vidéo mensuel réglé sur ${nextCapGb} Go.`,
+      );
+      setTimeout(() => setProfileSavedMsg(null), 3500);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de modifier le plafond vidéo mensuel.',
+      );
+    } finally {
+      setSavingVideoProxyCap(false);
+    }
+  };
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingProfile(true);
@@ -1096,6 +1157,9 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       if (typeof settingsJson.publicRelayUrl === 'string') {
         setPublicRelayUrlInput(settingsJson.publicRelayUrl);
         setConfiguredRelayUrl(settingsJson.publicRelayUrl);
+      }
+      if (settingsJson.videoProxyStatus && typeof settingsJson.videoProxyStatus === 'object') {
+        setVideoProxyStatus(settingsJson.videoProxyStatus as VideoProxyStatus);
       }
       onProfileUpdated(updated);
       setProfileSavedMsg('Paramètres enregistrés.');
@@ -3494,6 +3558,104 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   >
                     Désactivée
                   </button>
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-100">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                  <span className="block text-xs font-medium text-slate-700">
+                    Lecteur vidéo Google Drive & plafond mensuel Render
+                  </span>
+                  {videoProxyStatus && (
+                    <span
+                      className={`px-2 py-0.5 text-[10px] font-semibold rounded-full ${
+                        videoProxyStatus.capGb === 0
+                          ? 'bg-slate-100 text-slate-700'
+                          : videoProxyStatus.active
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {videoProxyStatus.capGb === 0
+                        ? 'Direct Google Drive (0 Mo)'
+                        : videoProxyStatus.active
+                          ? 'Lecteur épuré actif'
+                          : 'Bascule auto (0 Mo serveur)'}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-500 mb-2.5 leading-relaxed">
+                  Lit vos vidéos Google Drive dans le lecteur épuré du site tant que
+                  ce serveur reste sous le plafond mensuel choisi. Au-delà, le site
+                  bascule automatiquement sur le lecteur Google Drive jusqu’au 1er du
+                  mois suivant.
+                </p>
+
+                {videoProxyStatus && (
+                  <div className="mb-3 p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 tabular-nums">
+                      <span>Ce mois-ci ({videoProxyStatus.month})</span>
+                      <span>
+                        {formatBytes(videoProxyStatus.usedBytes)} /{' '}
+                        {videoProxyStatus.capGb > 0
+                          ? `${videoProxyStatus.capGb} Go`
+                          : '0 Go'}
+                      </span>
+                    </div>
+                    <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${
+                          !videoProxyStatus.active
+                            ? 'bg-amber-500'
+                            : videoProxyStatus.capBytes > 0 &&
+                                videoProxyStatus.usedBytes / videoProxyStatus.capBytes >= 0.85
+                              ? 'bg-amber-500'
+                              : 'bg-emerald-500'
+                        }`}
+                        style={{
+                          width: `${
+                            videoProxyStatus.capBytes > 0
+                              ? Math.min(
+                                  100,
+                                  Math.round(
+                                    (videoProxyStatus.usedBytes /
+                                      videoProxyStatus.capBytes) *
+                                      100,
+                                  ),
+                                )
+                              : 0
+                          }%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 bg-slate-100 rounded-lg">
+                  {[
+                    { value: 0, label: '0 Go (Direct)' },
+                    { value: 30, label: '30 Go' },
+                    { value: 60, label: '60 Go (Conseillé)' },
+                    { value: 85, label: '85 Go' },
+                  ].map((preset) => {
+                    const currentCap = videoProxyStatus?.capGb ?? 60;
+                    const selected = currentCap === preset.value;
+                    return (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        disabled={savingVideoProxyCap}
+                        onClick={() => void handleUpdateVideoProxyCap(preset.value)}
+                        className={`py-2 px-2.5 text-xs font-medium rounded-md transition-colors tabular-nums ${
+                          selected
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 

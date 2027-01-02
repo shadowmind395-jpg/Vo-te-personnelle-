@@ -202,7 +202,8 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   const [reportSent, setReportSent] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [gdriveReaderMode, setGdriveReaderMode] = useState<'auto' | 'embed' | 'pdf' | 'cbz'>('auto');
+  const [gdriveReaderMode, setGdriveReaderMode] = useState<'auto' | 'embed' | 'pdf' | 'cbz' | 'video'>('auto');
+  const [autoVideoFailed, setAutoVideoFailed] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const lastSavedTimeRef = useRef<number>(0);
@@ -245,8 +246,16 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     ? items.findIndex((x) => x.id === adjacent.next!.id)
     : -1;
 
-  const isVideo = item?.previewKind === 'video';
-  const useStrictSeriesNav = Boolean(adjacent?.isSameSeries || isVideo);
+  const isGdriveItem = item?.sourceType === 'gdrive' && Boolean(item?.rawProxyUrl);
+  const activePreviewKind: PreviewKind | undefined = item
+    ? isGdriveItem && gdriveReaderMode !== 'auto'
+      ? gdriveReaderMode
+      : item.previewKind
+    : undefined;
+  const isVideo = activePreviewKind === 'video';
+  const useStrictSeriesNav = Boolean(
+    adjacent?.isSameSeries || isVideo || item?.category === 'video',
+  );
 
   const prevTargetIndex = useStrictSeriesNav
     ? seriesPrevIndex
@@ -378,6 +387,8 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
     setReportSent(false);
     setReportError(null);
     setGdriveReaderMode('auto');
+    setAutoVideoFailed(false);
+    setIsPlaying(false);
     setTextTruncated(false);
     setTextError(null);
     setTextLoading(false);
@@ -468,6 +479,12 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
   if (!item) return null;
 
+  const isGdriveFile = item.sourceType === 'gdrive' && Boolean(item.rawProxyUrl);
+  const effectivePreviewKind: PreviewKind =
+    isGdriveFile && gdriveReaderMode !== 'auto' ? gdriveReaderMode : item.previewKind;
+  const readerInlineUrl =
+    isGdriveFile && item.rawProxyUrl ? item.rawProxyUrl : item.inlineUrl;
+
   const persistVideoPosition = (videoEl: HTMLVideoElement, forceCompleted = false) => {
     if (!Number.isFinite(videoEl.duration) || videoEl.duration <= 0) return;
     const current = Math.max(0, videoEl.currentTime || 0);
@@ -506,13 +523,13 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
   };
 
   const isScrollableReader =
-    item.previewKind === 'pdf' ||
-    item.previewKind === 'html' ||
-    item.previewKind === 'cbz' ||
-    item.previewKind === 'office' ||
-    item.previewKind === 'epub';
+    effectivePreviewKind === 'pdf' ||
+    effectivePreviewKind === 'html' ||
+    effectivePreviewKind === 'cbz' ||
+    effectivePreviewKind === 'office' ||
+    effectivePreviewKind === 'epub';
 
-  const canAutoScroll = isScrollableReader || (item.previewKind === 'image' && photoScrollMode === 'webtoon');
+  const canAutoScroll = isScrollableReader || (effectivePreviewKind === 'image' && photoScrollMode === 'webtoon');
 
   const toneFilterStyle: React.CSSProperties | undefined =
     readingTone === 'dim'
@@ -757,41 +774,60 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
         )}
 
         {(() => {
-          const isGdriveFile = item.sourceType === 'gdrive' && Boolean(item.rawProxyUrl);
-          const effectivePreviewKind: PreviewKind =
-            isGdriveFile && gdriveReaderMode !== 'auto' ? gdriveReaderMode : item.previewKind;
-          const readerInlineUrl =
-            isGdriveFile && item.rawProxyUrl ? item.rawProxyUrl : item.inlineUrl;
-
           if (effectivePreviewKind === 'embed') {
+            const isVideoEmbed = item.category === 'video';
             return (
-              <div className="w-full h-full flex flex-col items-center justify-center p-0 sm:p-3 gap-2 overflow-hidden bg-black">
-                <div className="relative flex-1 min-h-0 w-full rounded-none sm:rounded-xl overflow-hidden border-0 sm:border border-slate-800 bg-black">
-                  {item.sourceType === 'gdrive' && (
-                    <div
-                      className="absolute top-0 right-0 w-28 h-16 z-30 cursor-default"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        e.preventDefault();
-                      }}
-                      title="Sécurité de lecture"
+              <div className="w-full h-full flex flex-col items-center justify-between p-0 sm:p-3 gap-2 overflow-hidden bg-[#07090d]">
+                <div className="flex-1 min-h-0 w-full flex items-center justify-center p-0 sm:p-2">
+                  <div
+                    className={`relative overflow-hidden bg-black ${
+                      isVideoEmbed
+                        ? 'w-full max-w-5xl aspect-video max-h-full rounded-none sm:rounded-xl border-y sm:border border-[#232938] shadow-2xl'
+                        : 'w-full h-full rounded-none sm:rounded-xl border-0 sm:border border-slate-800'
+                    }`}
+                  >
+                    {item.sourceType === 'gdrive' && (
+                      <div
+                        className={
+                          isVideoEmbed
+                            ? 'absolute top-2 right-2 w-12 h-11 z-30 rounded-lg bg-black/95 border border-white/10 flex items-center justify-center text-[10px] font-bold tracking-wider text-white/50 select-none cursor-default'
+                            : 'absolute top-0 right-0 w-28 h-16 z-30 cursor-default'
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          e.preventDefault();
+                        }}
+                        title="Lecture sécurisée"
+                      >
+                        {isVideoEmbed ? 'HD' : null}
+                      </div>
+                    )}
+                    <iframe
+                      key={`${item.id}-${retryToken}`}
+                      src={item.externalEmbedUrl || item.inlineUrl}
+                      title={item.originalName}
+                      allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                      allowFullScreen
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full border-0 bg-black"
                     />
-                  )}
-                  <iframe
-                    key={`${item.id}-${retryToken}`}
-                    src={item.externalEmbedUrl || item.inlineUrl}
-                    title={item.originalName}
-                    allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
-                    allowFullScreen
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full border-0 bg-black"
-                  />
+                  </div>
                 </div>
-                <div className="w-full flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-900 border-t sm:border border-slate-800 rounded-none sm:rounded-xl shrink-0">
+                <div className="w-full max-w-5xl flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 bg-[#121620] border-t sm:border border-[#232938] rounded-none sm:rounded-xl shrink-0">
                   <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300 min-w-0">
-                    <span className="px-2 py-0.5 text-[10px] font-semibold bg-blue-600/25 text-blue-300 border border-blue-500/40 rounded shrink-0">
+                    <span className="px-2 py-0.5 text-[10px] font-semibold bg-[#E63946]/20 text-[#F3F4F6] border border-[#E63946]/40 rounded shrink-0">
                       {formatFileSizeOrSource(item.size, item.sourceType)}
                     </span>
+                    {isGdriveFile && isVideoEmbed && item.previewKind === 'video' && !autoVideoFailed && (
+                      <button
+                        type="button"
+                        onClick={() => setGdriveReaderMode('video')}
+                        className="px-2 py-1 text-[11px] font-medium text-slate-100 bg-[#1B202C] hover:bg-[#252C3D] border border-[#2C3448] rounded-lg transition-colors"
+                        title="Revenir au lecteur vidéo épuré"
+                      >
+                        Lecteur épuré
+                      </button>
+                    )}
                     {isGdriveFile && (item.category === 'webtoon' || item.category === 'manga' || item.category === 'document') && (
                       <>
                         <button
@@ -818,7 +854,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                       type="button"
                       disabled={!hasPrev}
                       onClick={() => hasPrev && onChangeIndex(prevTargetIndex)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed rounded-lg transition-colors"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-[#1B202C] hover:bg-[#252C3D] disabled:opacity-35 disabled:cursor-not-allowed rounded-lg transition-colors"
                     >
                       <ChevronLeft className="w-3.5 h-3.5" />
                       <span>Ép. préc.</span>
@@ -827,7 +863,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                       type="button"
                       disabled={!hasNext}
                       onClick={() => hasNext && onChangeIndex(nextTargetIndex)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-35 disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed rounded-lg transition-colors"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-[#E63946] hover:bg-[#cf2e3a] disabled:opacity-35 disabled:bg-[#1B202C] disabled:text-slate-400 disabled:cursor-not-allowed rounded-lg transition-colors"
                     >
                       <span>Ép. suiv.</span>
                       <ChevronRight className="w-3.5 h-3.5" />
@@ -892,7 +928,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
           return null;
         })()}
-        {item.previewKind === 'html' ? (
+        {effectivePreviewKind === 'html' ? (
           <HtmlArtifactReader
             inlineTextUrl={item.inlineTextUrl}
             downloadUrl={item.downloadUrl}
@@ -902,18 +938,18 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
             nextChapterTitle={nextChapterTitle}
             onNextChapter={handleNextChapter}
           />
-        ) : (item.sourceType === 'gdrive' && gdriveReaderMode !== 'auto') ||
-          item.previewKind === 'embed' ||
-          item.previewKind === 'cbz' ||
-          item.previewKind === 'pdf' ? null : item.previewKind === 'office' || item.previewKind === 'epub' ? (
+        ) : (isGdriveFile && gdriveReaderMode !== 'auto' && effectivePreviewKind !== 'video') ||
+          effectivePreviewKind === 'embed' ||
+          effectivePreviewKind === 'cbz' ||
+          effectivePreviewKind === 'pdf' ? null : effectivePreviewKind === 'office' || effectivePreviewKind === 'epub' ? (
           <OfficeDocumentReader
             inlineUrl={item.inlineUrl}
             downloadUrl={item.downloadUrl}
             fileName={item.originalName}
-            kind={item.previewKind}
+            kind={effectivePreviewKind}
             allowDownloads={allowDownloads}
           />
-        ) : item.previewKind === 'image' && !mediaErrorMsg ? (
+        ) : effectivePreviewKind === 'image' && !mediaErrorMsg ? (
           photoScrollMode === 'webtoon' ? (
             <div className="w-full h-full overflow-y-auto px-3 py-4">
               <div className="max-w-3xl mx-auto space-y-0">
@@ -965,16 +1001,16 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               />
             </div>
           )
-        ) : item.previewKind === 'video' && !mediaErrorMsg ? (
-          <div className="w-full h-full flex flex-col items-center justify-center p-3 sm:p-6 gap-3 overflow-hidden">
+        ) : effectivePreviewKind === 'video' && !mediaErrorMsg ? (
+          <div className="w-full h-full flex flex-col items-center justify-between p-0 sm:p-4 gap-2.5 overflow-hidden bg-[#07090d]">
             <div className="relative flex-1 min-h-0 w-full flex items-center justify-center">
               <video
                 ref={videoRef}
                 key={`${item.id}-${retryToken}`}
-                src={item.inlineUrl}
+                src={readerInlineUrl}
+                controls
                 controlsList={allowDownloads ? undefined : 'nodownload'}
                 disablePictureInPicture={antiCapture}
-                onClick={handleTogglePlay}
                 onContextMenu={
                   allowDownloads && !antiCapture ? undefined : (e) => e.preventDefault()
                 }
@@ -1041,13 +1077,19 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                   }
                 }}
                 onError={() => {
-                  void diagnoseMediaLoadFailure(item.inlineUrl, 'video').then((msg) =>
+                  if (isGdriveFile) {
+                    setAutoVideoFailed(true);
+                    setMediaErrorMsg(null);
+                    setGdriveReaderMode('embed');
+                    return;
+                  }
+                  void diagnoseMediaLoadFailure(readerInlineUrl, 'video').then((msg) =>
                     setMediaErrorMsg(msg),
                   );
                 }}
                 playsInline
                 preload="metadata"
-                className="max-h-full max-w-full rounded-lg bg-black cursor-pointer"
+                className="w-full max-w-5xl max-h-full aspect-video rounded-none sm:rounded-xl bg-black"
               >
                 {subtitleUrl && (
                   <track
@@ -1310,6 +1352,17 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                   </button>
                 )}
 
+                {isGdriveFile && (
+                  <button
+                    type="button"
+                    onClick={() => setGdriveReaderMode('embed')}
+                    className="px-2.5 py-1.5 text-[11px] font-medium text-slate-300 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors"
+                    title="Basculer sur le lecteur de secours (0 Mo serveur)"
+                  >
+                    Lecteur alternatif
+                  </button>
+                )}
+
                 {resumedNotice && (
                   <span className="hidden md:inline-block ml-2 text-[11px] font-medium text-emerald-400 tabular-nums">
                     {resumedNotice}
@@ -1340,7 +1393,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               </div>
             </div>
           </div>
-        ) : item.previewKind === 'audio' && !mediaErrorMsg ? (
+        ) : effectivePreviewKind === 'audio' && !mediaErrorMsg ? (
           <div className="w-full max-w-md mx-4 bg-slate-900 border border-slate-800 rounded-xl p-8 text-center">
             <div className="w-14 h-14 rounded-xl bg-blue-600/20 text-blue-400 flex items-center justify-center mx-auto mb-4">
               <Music className="w-7 h-7" />
@@ -1362,7 +1415,7 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
               className="w-full"
             />
           </div>
-        ) : item.previewKind === 'text' ? (
+        ) : effectivePreviewKind === 'text' ? (
           textLoading ? (
             <div className="flex flex-col items-center justify-center gap-3 text-slate-300 p-8">
               <Loader2 className="w-7 h-7 animate-spin text-blue-400" />

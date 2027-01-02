@@ -129,6 +129,15 @@ export interface VaultProfile {
   antiCapture: boolean;
 }
 
+export interface VideoProxyStatus {
+  month: string;
+  serverKey: string;
+  usedBytes: number;
+  capGb: number;
+  capBytes: number;
+  active: boolean;
+}
+
 export interface SeriesMetaEntry {
   coverFileId?: string;
   synopsis?: string;

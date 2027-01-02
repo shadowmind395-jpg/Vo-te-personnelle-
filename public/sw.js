@@ -1,4 +1,4 @@
-const CACHE_NAME = 'voute-shell-v2';
+const CACHE_NAME = 'voute-shell-v3';
 const MEDIA_CACHE_NAME = 'voute-media-v1';
 const MAX_MEDIA_ENTRIES = 60;
 const SHELL_ASSETS = ['/manifest.json', '/icon.svg', '/pwa-192x192.png'];
@@ -49,6 +49,7 @@ self.addEventListener('fetch', (event) => {
   const isShareMedia =
     /^\/api\/share\/[^/]+\/media\/[^/]+$/.test(url.pathname) &&
     !url.searchParams.has('download') &&
+    !url.searchParams.has('raw') &&
     !req.headers.has('range');
 
   if (isShareMedia) {
@@ -89,6 +90,6 @@ self.addEventListener('fetch', (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req)),
+      .catch(() => caches.match(req).then((cached) => cached || Response.error())),
   );
 });
