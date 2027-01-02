@@ -39,7 +39,8 @@ export function detectExternalProviderLabel(rawUrl: string): string | null {
     if (host.includes('dailymotion.com') || host === 'dai.ly') return 'Dailymotion';
     if (host.includes('streamtape.')) return 'Streamtape';
     if (host.includes('sibnet.ru')) return 'Sibnet';
-    if (host.includes('ok.ru')) return 'OK.ru';
+    if (host.includes('ok.ru') || host.includes('odnoklassniki.ru')) return 'OK.ru';
+    if (host.includes('archive.org')) return 'Archive.org';
     if (host.includes('vk.com')) return 'VK';
     if (/\.(mp4|m4v|webm|mov|ogv)(\?|#|$)/i.test(parsed.pathname)) return 'Vidéo directe';
     if (/\.(mp3|m4a|ogg|wav)(\?|#|$)/i.test(parsed.pathname)) return 'Audio direct';

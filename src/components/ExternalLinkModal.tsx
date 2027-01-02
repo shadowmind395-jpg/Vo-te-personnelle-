@@ -120,7 +120,7 @@ export const ExternalLinkModal: React.FC<ExternalLinkModalProps> = ({
                 Ajouter via Google Drive ou lien externe
               </h3>
               <p className="text-[11px] text-slate-500">
-                0 Go consommés sur Backblaze B2 · Fonctionne 24h/24 sur Render
+                0 Go consommés sur Tigris · Fonctionne 24h/24 sur Render
               </p>
             </div>
           </div>
@@ -146,7 +146,7 @@ export const ExternalLinkModal: React.FC<ExternalLinkModalProps> = ({
             <div className="text-blue-800/90">
               <strong>Économie de quota :</strong> privilégiez les <strong>PDF (&lt; 100 Mo)</strong>,
               vidéos et images (compressés en WebP/JPG léger) pour consommer{' '}
-              <strong>0 Mo Render</strong> et <strong>0 Go B2</strong>. Les archives{' '}
+              <strong>0 Mo Render</strong> et <strong>0 Go Tigris</strong>. Les archives{' '}
               <code>.cbz</code> / <code>.zip</code> s’ouvrent dans le lecteur Webtoon mais consomment
               la bande passante Render.
             </div>
@@ -206,7 +206,7 @@ export const ExternalLinkModal: React.FC<ExternalLinkModalProps> = ({
               rows={5}
               value={rawLinks}
               onChange={(e) => setRawLinks(e.target.value)}
-              placeholder={`Exemples :\nhttps://drive.google.com/drive/folders/...\nAnime E01 S1 VF | https://drive.google.com/file/d/.../view\nAnime E02 S1 VF | https://www.dailymotion.com/video/...`}
+              placeholder={`Exemples :\nAnime E01 S1 VF | https://video.sibnet.ru/video1234567\nAnime E02 S1 VF | https://ok.ru/video/1234567890123\nAnime E03 S1 VOSTFR | https://archive.org/details/mon-video\nhttps://drive.google.com/drive/folders/...`}
               className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
             />
             {parsedEntries.length > 0 && (

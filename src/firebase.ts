@@ -507,6 +507,219 @@ function clampNum(val: unknown, min: number, max: number): number | undefined {
   return Math.min(max, Math.max(min, val));
 }
 
+interface RestValue {
+  stringValue?: string;
+  booleanValue?: boolean;
+  integerValue?: string;
+  doubleValue?: number;
+  arrayValue?: { values?: RestValue[] };
+}
+
+function readRestNumber(fields: Record<string, RestValue>, key: string): number | undefined {
+  const val = fields[key];
+  if (!val) return undefined;
+  if (typeof val.doubleValue === 'number' && Number.isFinite(val.doubleValue)) {
+    return val.doubleValue;
+  }
+  if (typeof val.integerValue === 'string') {
+    const parsed = Number(val.integerValue);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function toRestNumber(num: number): RestValue {
+  return Number.isInteger(num) ? { integerValue: String(num) } : { doubleValue: num };
+}
+
+function parseFavoritesKeys(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((k): k is string => typeof k === 'string' && k.length > 0 && k.length <= 160)
+    .slice(0, 200);
+}
+
+async function restListReadingProgress(
+  user: User,
+  uid: string,
+): Promise<Record<string, CloudReadingProgressInput>> {
+  const idToken = await user.getIdToken();
+  const res = await fetchWithRetry(
+    `${FIRESTORE_DOC_BASE}/vaultProfiles/${encodeURIComponent(uid)}:runQuery`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'readingProgress' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'ownerUid' },
+              op: 'EQUAL',
+              value: { stringValue: uid },
+            },
+          },
+          limit: 200,
+        },
+      }),
+    },
+  );
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    const msg =
+      (body as { error?: { message?: string } } | null)?.error?.message ||
+      `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  const rows = (await res.json()) as Array<{
+    document?: { name?: string; fields?: Record<string, RestValue> };
+  }>;
+  const result: Record<string, CloudReadingProgressInput> = {};
+  for (const row of rows) {
+    const docName = row.document?.name;
+    const fields = row.document?.fields;
+    if (!docName || !fields) continue;
+    const fileId = docName.split('/').pop() || '';
+    if (!VALID_ID_RE.test(fileId)) continue;
+    const updatedAtMs = readRestNumber(fields, 'updatedAtMs') ?? Date.now();
+    const page = clampNum(readRestNumber(fields, 'page'), 0, 100000);
+    const totalPages = clampNum(readRestNumber(fields, 'totalPages'), 0, 100000);
+    const scrollRatio = clampNum(readRestNumber(fields, 'scrollRatio'), 0, 1);
+    const currentTime = clampNum(readRestNumber(fields, 'currentTime'), 0, 864000);
+    const duration = clampNum(readRestNumber(fields, 'duration'), 0, 864000);
+    const completed = fields.completed?.booleanValue;
+    result[fileId] = {
+      ...(page !== undefined ? { page } : {}),
+      ...(totalPages !== undefined ? { totalPages } : {}),
+      ...(scrollRatio !== undefined ? { scrollRatio } : {}),
+      ...(currentTime !== undefined ? { currentTime } : {}),
+      ...(duration !== undefined ? { duration } : {}),
+      ...(typeof completed === 'boolean' ? { completed } : {}),
+      updatedAt: new Date(updatedAtMs).toISOString(),
+    };
+  }
+  return result;
+}
+
+async function restUpsertReadingProgress(
+  user: User,
+  uid: string,
+  fileId: string,
+  fields: Record<string, RestValue>,
+): Promise<void> {
+  const idToken = await user.getIdToken();
+  const res = await fetchWithRetry(`${FIRESTORE_DOC_BASE}:commit`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      writes: [
+        {
+          update: {
+            name: `${FIRESTORE_DOC_PREFIX}/vaultProfiles/${uid}/readingProgress/${fileId}`,
+            fields,
+          },
+          updateTransforms: [
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+        },
+      ],
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    const msg =
+      (body as { error?: { message?: string } } | null)?.error?.message ||
+      `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+}
+
+async function restDeleteReadingProgress(user: User, uid: string, fileId: string): Promise<void> {
+  const idToken = await user.getIdToken();
+  const res = await fetchWithRetry(
+    `${FIRESTORE_DOC_BASE}/vaultProfiles/${encodeURIComponent(uid)}/readingProgress/${encodeURIComponent(fileId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` },
+    },
+  );
+  if (res.status === 404) return;
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    const msg =
+      (body as { error?: { message?: string } } | null)?.error?.message ||
+      `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+}
+
+async function restGetFavorites(user: User, uid: string): Promise<string[] | null> {
+  const idToken = await user.getIdToken();
+  const res = await fetchWithRetry(
+    `${FIRESTORE_DOC_BASE}/vaultProfiles/${encodeURIComponent(uid)}/preferences/favorites`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${idToken}` },
+    },
+  );
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    const msg =
+      (body as { error?: { message?: string } } | null)?.error?.message ||
+      `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  const data = (await res.json()) as { fields?: Record<string, RestValue> };
+  const rawValues = data.fields?.keys?.arrayValue?.values;
+  if (!Array.isArray(rawValues)) return [];
+  return parseFavoritesKeys(rawValues.map((v) => v.stringValue));
+}
+
+async function restSaveFavorites(user: User, uid: string, cleanKeys: string[]): Promise<void> {
+  const idToken = await user.getIdToken();
+  const res = await fetchWithRetry(`${FIRESTORE_DOC_BASE}:commit`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      writes: [
+        {
+          update: {
+            name: `${FIRESTORE_DOC_PREFIX}/vaultProfiles/${uid}/preferences/favorites`,
+            fields: {
+              ownerUid: { stringValue: uid },
+              keys: {
+                arrayValue: {
+                  values: cleanKeys.map((k) => ({ stringValue: k })),
+                },
+              },
+            },
+          },
+          updateTransforms: [
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+        },
+      ],
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    const msg =
+      (body as { error?: { message?: string } } | null)?.error?.message ||
+      `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+}
+
 export async function loadCloudReadingProgress(
   uid: string,
 ): Promise<Record<string, CloudReadingProgressInput>> {
@@ -544,6 +757,21 @@ export async function loadCloudReadingProgress(
     });
     return result;
   } catch (err) {
+    if (isTransientConnectivityError(err)) {
+      if (auth.currentUser && auth.currentUser.uid === uid) {
+        try {
+          return await restListReadingProgress(auth.currentUser, uid);
+        } catch (restErr) {
+          if (isTransientConnectivityError(restErr)) return {};
+          try {
+            handleFirestoreError(restErr, OperationType.LIST, colPath);
+          } catch {
+            return {};
+          }
+        }
+      }
+      return {};
+    }
     try {
       handleFirestoreError(err, OperationType.LIST, colPath);
     } catch {
@@ -566,21 +794,60 @@ export async function upsertCloudReadingProgress(
     updatedAtMs,
     updatedAt: serverTimestamp(),
   };
+  const restFields: Record<string, RestValue> = {
+    ownerUid: { stringValue: uid },
+    fileId: { stringValue: fileId },
+    updatedAtMs: toRestNumber(updatedAtMs),
+  };
   const page = clampNum(entry.page, 0, 100000);
   const totalPages = clampNum(entry.totalPages, 0, 100000);
   const scrollRatio = clampNum(entry.scrollRatio, 0, 1);
   const currentTime = clampNum(entry.currentTime, 0, 864000);
   const duration = clampNum(entry.duration, 0, 864000);
-  if (page !== undefined) payload.page = page;
-  if (totalPages !== undefined) payload.totalPages = totalPages;
-  if (scrollRatio !== undefined) payload.scrollRatio = scrollRatio;
-  if (currentTime !== undefined) payload.currentTime = currentTime;
-  if (duration !== undefined) payload.duration = duration;
-  if (typeof entry.completed === 'boolean') payload.completed = entry.completed;
+  if (page !== undefined) {
+    payload.page = page;
+    restFields.page = toRestNumber(page);
+  }
+  if (totalPages !== undefined) {
+    payload.totalPages = totalPages;
+    restFields.totalPages = toRestNumber(totalPages);
+  }
+  if (scrollRatio !== undefined) {
+    payload.scrollRatio = scrollRatio;
+    restFields.scrollRatio = toRestNumber(scrollRatio);
+  }
+  if (currentTime !== undefined) {
+    payload.currentTime = currentTime;
+    restFields.currentTime = toRestNumber(currentTime);
+  }
+  if (duration !== undefined) {
+    payload.duration = duration;
+    restFields.duration = toRestNumber(duration);
+  }
+  if (typeof entry.completed === 'boolean') {
+    payload.completed = entry.completed;
+    restFields.completed = { booleanValue: entry.completed };
+  }
 
   try {
     await setDoc(doc(db, 'vaultProfiles', uid, 'readingProgress', fileId), payload);
   } catch (err) {
+    if (isTransientConnectivityError(err)) {
+      if (auth.currentUser && auth.currentUser.uid === uid) {
+        try {
+          await restUpsertReadingProgress(auth.currentUser, uid, fileId, restFields);
+          return;
+        } catch (restErr) {
+          if (isTransientConnectivityError(restErr)) return;
+          try {
+            handleFirestoreError(restErr, OperationType.WRITE, docPath);
+          } catch {
+            return;
+          }
+        }
+      }
+      return;
+    }
     try {
       handleFirestoreError(err, OperationType.WRITE, docPath);
     } catch {
@@ -595,6 +862,22 @@ export async function deleteCloudReadingProgress(uid: string, fileId: string): P
   try {
     await deleteDoc(doc(db, 'vaultProfiles', uid, 'readingProgress', fileId));
   } catch (err) {
+    if (isTransientConnectivityError(err)) {
+      if (auth.currentUser && auth.currentUser.uid === uid) {
+        try {
+          await restDeleteReadingProgress(auth.currentUser, uid, fileId);
+          return;
+        } catch (restErr) {
+          if (isTransientConnectivityError(restErr)) return;
+          try {
+            handleFirestoreError(restErr, OperationType.DELETE, docPath);
+          } catch {
+            return;
+          }
+        }
+      }
+      return;
+    }
     try {
       handleFirestoreError(err, OperationType.DELETE, docPath);
     } catch {
@@ -603,22 +886,39 @@ export async function deleteCloudReadingProgress(uid: string, fileId: string): P
   }
 }
 
-export async function loadCloudFavorites(uid: string): Promise<string[] | null> {
+/**
+ * Returns:
+ * - string[] when loaded from Firestore
+ * - null when the document does not exist yet
+ * - undefined when temporarily offline/unreachable (so callers avoid redundant writes)
+ */
+export async function loadCloudFavorites(uid: string): Promise<string[] | null | undefined> {
   if (!VALID_ID_RE.test(uid)) return null;
   const docPath = `vaultProfiles/${uid}/preferences/favorites`;
   try {
     const snap = await getDoc(doc(db, 'vaultProfiles', uid, 'preferences', 'favorites'));
     if (!snap.exists()) return null;
-    const keys = snap.data().keys;
-    if (!Array.isArray(keys)) return [];
-    return keys
-      .filter((k): k is string => typeof k === 'string' && k.length > 0 && k.length <= 160)
-      .slice(0, 200);
+    return parseFavoritesKeys(snap.data().keys);
   } catch (err) {
+    if (isTransientConnectivityError(err)) {
+      if (auth.currentUser && auth.currentUser.uid === uid) {
+        try {
+          return await restGetFavorites(auth.currentUser, uid);
+        } catch (restErr) {
+          if (isTransientConnectivityError(restErr)) return undefined;
+          try {
+            handleFirestoreError(restErr, OperationType.GET, docPath);
+          } catch {
+            return undefined;
+          }
+        }
+      }
+      return undefined;
+    }
     try {
       handleFirestoreError(err, OperationType.GET, docPath);
     } catch {
-      return null;
+      return undefined;
     }
   }
 }
@@ -626,9 +926,7 @@ export async function loadCloudFavorites(uid: string): Promise<string[] | null> 
 export async function saveCloudFavorites(uid: string, keys: string[]): Promise<void> {
   if (!VALID_ID_RE.test(uid)) return;
   const docPath = `vaultProfiles/${uid}/preferences/favorites`;
-  const cleanKeys = Array.from(
-    new Set(keys.filter((k) => typeof k === 'string' && k.length > 0 && k.length <= 160)),
-  ).slice(0, 200);
+  const cleanKeys = Array.from(new Set(parseFavoritesKeys(keys))).slice(0, 200);
   try {
     await setDoc(doc(db, 'vaultProfiles', uid, 'preferences', 'favorites'), {
       ownerUid: uid,
@@ -636,6 +934,22 @@ export async function saveCloudFavorites(uid: string, keys: string[]): Promise<v
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
+    if (isTransientConnectivityError(err)) {
+      if (auth.currentUser && auth.currentUser.uid === uid) {
+        try {
+          await restSaveFavorites(auth.currentUser, uid, cleanKeys);
+          return;
+        } catch (restErr) {
+          if (isTransientConnectivityError(restErr)) return;
+          try {
+            handleFirestoreError(restErr, OperationType.WRITE, docPath);
+          } catch {
+            return;
+          }
+        }
+      }
+      return;
+    }
     try {
       handleFirestoreError(err, OperationType.WRITE, docPath);
     } catch {

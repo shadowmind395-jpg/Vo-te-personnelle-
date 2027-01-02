@@ -121,13 +121,13 @@ function parseDelimitedText(raw: string, delimiter: string): string[][] {
 
 function describeMediaHttpError(status: number, kind: 'image' | 'video' | 'audio' | 'text'): string {
   if (status === 403) {
-    return 'Lecture refusée par le stockage cloud (vérifiez les droits Read sur Backblaze B2).';
+    return 'Lecture refusée par le stockage cloud (vérifiez les droits de lecture sur Tigris).';
   }
   if (status === 404) {
     return 'Fichier introuvable sur le stockage cloud ou supprimé.';
   }
   if (status === 503) {
-    return 'Quota quotidien de téléchargement Backblaze B2 atteint (1 Go/jour). Il se réinitialise automatiquement à minuit UTC ou peut être augmenté dans Backblaze (Caps & Alerts).';
+    return 'Quota temporairement atteint sur le stockage cloud. Réessayez plus tard.';
   }
   if (status >= 500) {
     return `Le serveur ou le stockage cloud n’a pas répondu (HTTP ${status}).`;

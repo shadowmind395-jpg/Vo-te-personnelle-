@@ -538,7 +538,7 @@ async function parseEpub(zip: JSZip, fallbackTitle: string): Promise<ParsedDocum
 
 function getHttpErrorMessage(status: number): string {
   if (status === 403) {
-    return 'Lecture refusée par le stockage cloud (vérifiez les droits Read sur Backblaze B2).';
+    return 'Lecture refusée par le stockage cloud (vérifiez les droits de lecture sur Tigris).';
   }
   if (status === 404) {
     return 'Fichier introuvable sur le stockage cloud.';

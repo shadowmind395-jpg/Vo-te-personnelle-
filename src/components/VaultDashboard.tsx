@@ -1835,7 +1835,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
           ),
     [files, storageSummary],
   );
-  const b2QuotaBytes = storageSummary?.b2QuotaBytes ?? 10 * 1024 * 1024 * 1024;
+  const b2QuotaBytes = storageSummary?.b2QuotaBytes ?? 5 * 1024 * 1024 * 1024;
   const b2UsagePercent = Math.min(
     100,
     Math.round((totalStorageBytes / Math.max(1, b2QuotaBytes)) * 100),
@@ -1967,7 +1967,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
               </span>
               <span aria-hidden="true">·</span>
               <span>
-                {formatBytes(totalStorageBytes)} / {formatBytes(b2QuotaBytes)} B2 ({b2UsagePercent}%)
+                {formatBytes(totalStorageBytes)} / {formatBytes(b2QuotaBytes)} Tigris ({b2UsagePercent}%)
               </span>
               {externalItemsCount > 0 && (
                 <>
@@ -2208,11 +2208,11 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
               </div>
             </div>
 
-            {/* Compact Backblaze B2 storage meter */}
+            {/* Compact Tigris storage meter */}
             <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div className="flex items-center gap-3 min-w-0 flex-1">
                 <span className="text-xs font-medium text-slate-700 whitespace-nowrap">
-                  Stockage B2 partagé
+                  Stockage Tigris partagé
                 </span>
                 <div className="h-2 flex-1 max-w-xs bg-slate-100 rounded-full overflow-hidden">
                   <div
@@ -2232,7 +2232,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
               </div>
               <div className="flex flex-wrap items-center gap-2.5">
                 <span className="text-[11px] text-slate-500 whitespace-nowrap">
-                  Drive / liens externes = 0 Go B2
+                  Drive / liens externes = 0 Go Tigris
                 </span>
                 <button
                   type="button"
@@ -2242,7 +2242,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                     (!batchOptimizing &&
                       (Boolean(optimizingFileId) || compressibleFilesCount === 0))
                   }
-                  title="Recompresser les images et webtoons .cbz/.zip existants sur Backblaze B2"
+                  title="Recompresser les images et webtoons .cbz/.zip existants sur Tigris"
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border transition-colors whitespace-nowrap disabled:opacity-45 ${
                     batchOptimizing
                       ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'

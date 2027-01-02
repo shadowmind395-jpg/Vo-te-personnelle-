@@ -11,6 +11,9 @@ export function setFavoritesCloudUser(uid: string | null): void {
 export async function syncFavoritesFromCloud(uid: string): Promise<string[]> {
   const local = getFavoriteSeriesKeys();
   const remote = await loadCloudFavorites(uid);
+  if (remote === undefined) {
+    return local;
+  }
   if (remote === null) {
     if (local.length > 0) {
       void saveCloudFavorites(uid, local);

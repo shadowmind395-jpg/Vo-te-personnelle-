@@ -197,7 +197,7 @@ const ALLOWED_OWNER_EMAILS = new Set([
   'shadowmind395@gmail.com',
   'apppostboostai@gmail.com',
 ]);
-const B2_FREE_QUOTA_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB Backblaze B2 free cap
+const B2_FREE_QUOTA_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB Tigris free cap
 
 const S3_STORE_KEY = 'voute/store.json';
 
@@ -365,6 +365,85 @@ const S3_SIGNED_URL_TTL_SECONDS =
   Number.isFinite(RAW_SIGNED_TTL) && RAW_SIGNED_TTL > 0
     ? Math.max(60, Math.min(3600, Math.floor(RAW_SIGNED_TTL)))
     : 1800;
+
+function parseOptionalHttpsOrigin(raw: string | undefined): string | null {
+  const cleaned = stripOuterQuotes(raw);
+  if (!cleaned) return null;
+  try {
+    const parsed = new URL(cleaned);
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash ||
+      (parsed.pathname !== '/' && parsed.pathname !== '')
+    ) {
+      console.warn('Ignoring invalid B2_CDN_BASE_URL (must be a bare https:// origin).');
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    console.warn('Ignoring invalid B2_CDN_BASE_URL (could not parse URL).');
+    return null;
+  }
+}
+
+// Optional Cloudflare-proxied custom domain (Bandwidth Alliance) for Backblaze B2 non-video assets ONLY.
+// Videos and audio are strictly excluded to comply with Cloudflare's free CDN Terms of Service.
+const B2_CDN_BASE_URL = parseOptionalHttpsOrigin(
+  process.env.B2_CDN_BASE_URL || process.env.S3_CDN_BASE_URL,
+);
+const B2_CDN_ALLOWED_PREVIEW_KINDS = new Set<PreviewKind>([
+  'image',
+  'cbz',
+  'pdf',
+  'epub',
+  'html',
+  'text',
+  'office',
+]);
+const B2_CDN_BLOCKED_EXTENSIONS_RE =
+  /\.(mp4|m4v|webm|mov|mkv|avi|flv|wmv|ogv|ts|m2ts|3gp|mpg|mpeg|mp3|m4a|wav|flac|aac|ogg|opus)$/i;
+
+function isB2CdnAllowedAsset(
+  file: StoredFileRecord,
+  effectiveMime: string,
+  previewKind: PreviewKind,
+  s3Key: string,
+): boolean {
+  if (!B2_CDN_BASE_URL) return false;
+  if (file.category === 'video' || file.category === 'audio') return false;
+  if (previewKind === 'video' || previewKind === 'audio') return false;
+  const lowerMime = (effectiveMime || '').toLowerCase();
+  if (lowerMime.startsWith('video/') || lowerMime.startsWith('audio/')) return false;
+  if (lowerMime === 'image/svg+xml') return false;
+  if (
+    B2_CDN_BLOCKED_EXTENSIONS_RE.test(file.originalName) ||
+    B2_CDN_BLOCKED_EXTENSIONS_RE.test(s3Key)
+  ) {
+    return false;
+  }
+  if (B2_CDN_ALLOWED_PREVIEW_KINDS.has(previewKind)) return true;
+  if (lowerMime === 'application/json' || /\.json$/i.test(file.originalName)) return true;
+  return false;
+}
+
+function rewriteSignedB2UrlToCdn(
+  signedUrl: string,
+  readStorage: S3StorageConfig,
+): string {
+  if (!B2_CDN_BASE_URL) return signedUrl;
+  try {
+    const parsed = new URL(signedUrl);
+    if (parsed.protocol !== 'https:' || parsed.host !== readStorage.endpointHost) {
+      return signedUrl;
+    }
+    return `${B2_CDN_BASE_URL}${parsed.pathname}${parsed.search}`;
+  } catch {
+    return signedUrl;
+  }
+}
 
 let lastStoreETagBackend: 's3' | 'r2' | null = null;
 
@@ -2319,6 +2398,46 @@ function parseExternalMediaUrl(
     }
   }
 
+  // Sibnet (auto-converts watch URLs to shell.php embed)
+  if (host === 'sibnet.ru' || host.endsWith('.sibnet.ru')) {
+    const qId = pathname.includes('shell.php') ? parsed.searchParams.get('videoid') || '' : '';
+    const pMatch = pathname.match(/\/video\/?(\d{4,15})(?:[-/?#]|$)/i);
+    const vid = /^\d{4,15}$/.test(qId) ? qId : pMatch?.[1] || '';
+    if (vid) {
+      return {
+        sourceType: 'external',
+        externalUrl: safeHref,
+        externalEmbedUrl: `https://video.sibnet.ru/shell.php?videoid=${vid}`,
+        previewKind: 'embed',
+        category: 'video',
+        mimeType: 'video/mp4',
+        defaultTitle: `Vidéo Sibnet - ${vid}`,
+      };
+    }
+  }
+
+  // OK.ru (auto-converts video/live URLs to videoembed player)
+  if (
+    host === 'ok.ru' ||
+    host.endsWith('.ok.ru') ||
+    host === 'odnoklassniki.ru' ||
+    host.endsWith('.odnoklassniki.ru')
+  ) {
+    const match = pathname.match(/^\/(?:videoembed|video|live)\/(\d{6,20})(?:\/|$)/i);
+    const vid = match?.[1] || '';
+    if (vid) {
+      return {
+        sourceType: 'external',
+        externalUrl: safeHref,
+        externalEmbedUrl: `https://ok.ru/videoembed/${vid}`,
+        previewKind: 'embed',
+        category: 'video',
+        mimeType: 'video/mp4',
+        defaultTitle: `Vidéo OK.ru - ${vid}`,
+      };
+    }
+  }
+
   // Direct video / audio / image URLs
   const urlExt = path.extname(pathname).toLowerCase();
   if (['.mp4', '.m4v', '.webm', '.mov', '.ogv'].includes(urlExt)) {
@@ -2358,7 +2477,34 @@ function parseExternalMediaUrl(
     };
   }
 
-  // Generic external embed player (e.g. sibnet, ok.ru, sendvid, etc.)
+  // Archive.org (auto-converts /details/<id> to /embed/<id>; direct .mp4/.mp3 handled above)
+  if (host === 'archive.org' || host.endsWith('.archive.org')) {
+    const match = pathname.match(/^\/(?:details|embed)\/(.+)$/i);
+    if (match?.[1]) {
+      const segments = match[1]
+        .split('/')
+        .map((seg) => seg.trim())
+        .filter(Boolean);
+      const validSegments =
+        segments.length > 0 &&
+        segments.every((seg) => seg !== '.' && seg !== '..' && /^[A-Za-z0-9._%+-]+$/.test(seg));
+      if (validSegments) {
+        const safePath = segments.join('/');
+        const baseId = decodeURIComponent(segments[0]).slice(0, 80);
+        return {
+          sourceType: 'external',
+          externalUrl: safeHref,
+          externalEmbedUrl: `https://archive.org/embed/${safePath}`,
+          previewKind: 'embed',
+          category: 'video',
+          mimeType: 'video/mp4',
+          defaultTitle: sanitizeFileName(baseId || 'Archive.org'),
+        };
+      }
+    }
+  }
+
+  // Generic external embed player (e.g. sendvid, etc.)
   const resolved = categoryForHint('video');
   const fallbackBase = path.basename(pathname).replace(/\.[^.]+$/, '') || host;
   return {
@@ -2767,11 +2913,20 @@ async function trySendSignedS3Redirect(
       { expiresIn },
     );
 
+    const useB2Cdn =
+      Boolean(B2_CDN_BASE_URL) &&
+      s3Storage !== null &&
+      readStorage === s3Storage &&
+      isB2CdnAllowedAsset(file, effectiveMime, previewKind, s3Key);
+    const redirectUrl = useB2Cdn
+      ? rewriteSignedB2UrlToCdn(signedUrl, readStorage)
+      : signedUrl;
+
     // Never cache the 302 redirect itself so revoked shares or changed 18+ PINs stop working immediately.
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.redirect(302, signedUrl);
+    res.redirect(302, redirectUrl);
     return true;
   } catch (err) {
     console.warn('Presigned S3 redirect failed, falling back to stream:', err);

@@ -203,7 +203,7 @@ export const StatsPanel: React.FC<StatsPanelProps> = ({ getIdToken }) => {
         <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-semibold text-slate-900">
-              Espace partagé Backblaze B2 (gratuit)
+              Espace partagé Tigris (gratuit)
             </span>
             <span className="font-mono text-slate-700 tabular-nums">
               {formatBytes(ownerStats.storage.b2UsedBytes)} /{' '}
@@ -230,11 +230,11 @@ export const StatsPanel: React.FC<StatsPanelProps> = ({ getIdToken }) => {
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 tabular-nums">
                   <span>
-                    {pct}% utilisé · {ownerStats.storage.b2FileCount} fichier(s) sur Backblaze B2
+                    {pct}% utilisé · {ownerStats.storage.b2FileCount} fichier(s) sur Tigris
                   </span>
                   <span>
                     {ownerStats.storage.gdriveCount} sur Google Drive ·{' '}
-                    {ownerStats.storage.externalCount} lien(s) externe(s) (0 Go B2)
+                    {ownerStats.storage.externalCount} lien(s) externe(s) (0 Go Tigris)
                   </span>
                 </div>
               </>
