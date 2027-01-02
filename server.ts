@@ -118,6 +118,7 @@ interface OwnerSettings {
   adultSecretHash?: string;
   adultSecretVersion?: number;
   adultVisibility?: AdultVisibility;
+  adultRequireCode?: boolean;
   seriesMeta?: Record<string, SeriesMetaEntry>;
   ownerEmail?: string;
   ownerDisplayName?: string;
@@ -906,17 +907,23 @@ function resolveShareBySlug(slug: string): StoredShareRecord | null {
   };
 }
 
+function isAdultCodeRequired(ownerUid: string): boolean {
+  return store.ownerSettings?.[ownerUid]?.adultRequireCode !== false;
+}
+
 function getOwnerAdultMeta(ownerUid: string): {
   hasAdultPassword: boolean;
   adultLockType: LockType;
   adultVisibility: AdultVisibility;
+  adultRequireCode: boolean;
 } {
   const s = store.ownerSettings?.[ownerUid];
   const hasAdultPassword = Boolean(s?.adultSecretSalt && s?.adultSecretHash);
   const adultLockType: LockType = s?.adultLockType === 'password' ? 'password' : 'pin';
   const adultVisibility: AdultVisibility =
     s?.adultVisibility === 'hidden' ? 'hidden' : 'visible_locked';
-  return { hasAdultPassword, adultLockType, adultVisibility };
+  const adultRequireCode = isAdultCodeRequired(ownerUid);
+  return { hasAdultPassword, adultLockType, adultVisibility, adultRequireCode };
 }
 
 function getOwnerAdultVersion(ownerUid: string): number {
@@ -1988,11 +1995,13 @@ interface FolderTags {
 async function fetchGoogleDriveFolderContents(folderId: string): Promise<{
   folderTitle: string | null;
   entries: Array<{ id: string; title: string; url: string }>;
+  hadPartialError: boolean;
 }> {
   const seenFiles = new Set<string>();
   const visitedFolders = new Set<string>();
   const entries: Array<{ id: string; title: string; url: string }> = [];
   let mainFolderTitle: string | null = null;
+  let hadPartialError = false;
 
   // Les noms des sous-dossiers (Saison, VF/VOSTFR, OAV, Films) deviennent des tags
   function readFolderTags(title: string, inherited: FolderTags): FolderTags {
@@ -2027,9 +2036,15 @@ async function fetchGoogleDriveFolderContents(folderId: string): Promise<{
         },
         signal: AbortSignal.timeout(7000),
       });
-    } catch {
-      return;
-    }
+      } catch {
+        if (depth === 0) {
+          throw new Error(
+            'Impossible de contacter Google Drive pour le moment. Réessayez dans un instant.',
+          );
+        }
+        hadPartialError = true;
+        return;
+      }
 
     if (
       driveRes.status === 401 ||
@@ -2041,9 +2056,18 @@ async function fetchGoogleDriveFolderContents(folderId: string): Promise<{
           'Ce dossier Google Drive est privé. Réglez le partage sur « Tous les utilisateurs disposant du lien : Lecteur ».',
         );
       }
+      hadPartialError = true;
       return;
     }
-    if (!driveRes.ok) return;
+    if (!driveRes.ok) {
+      if (depth === 0) {
+        throw new Error(
+          `Google Drive a renvoyé une erreur temporaire (HTTP ${driveRes.status}). Réessayez.`,
+        );
+      }
+      hadPartialError = true;
+      return;
+    }
 
     const html = await driveRes.text();
     if (
@@ -2099,7 +2123,10 @@ async function fetchGoogleDriveFolderContents(folderId: string): Promise<{
         title: cleanedTitle || `Google Drive - ${fileId.slice(0, 8)}`,
         url: fileUrl,
       });
-      if (entries.length >= 200) break;
+      if (entries.length >= 200) {
+        hadPartialError = true;
+        break;
+      }
     }
 
     // Extract subfolders
@@ -2122,7 +2149,7 @@ async function fetchGoogleDriveFolderContents(folderId: string): Promise<{
     a.title.localeCompare(b.title, 'fr', { numeric: true, sensitivity: 'base' }),
   );
 
-  return { folderTitle: mainFolderTitle, entries };
+  return { folderTitle: mainFolderTitle, entries, hadPartialError };
 }
 
 function parseExternalMediaUrl(
@@ -3050,7 +3077,7 @@ async function startServer() {
         const fileCount = store.files.filter(
           (f) =>
             f.ownerUid === uid &&
-            (adultMeta.adultVisibility !== 'hidden' || !f.isAdult),
+            (!adultMeta.adultRequireCode || adultMeta.adultVisibility !== 'hidden' || !f.isAdult),
         ).length;
         const activeOpenShare = store.shares
           .filter(
@@ -3110,6 +3137,7 @@ async function startServer() {
     const hasPublicCatalogTitle = typeof req.body?.publicCatalogTitle === 'string';
     const hasAdultVisibility = req.body?.adultVisibility !== undefined;
     const hasAdultLockType = req.body?.adultLockType !== undefined;
+    const hasAdultRequireCode = req.body?.adultRequireCode !== undefined;
     const hasAdultSecret = typeof req.body?.adultSecret === 'string' && req.body.adultSecret.trim().length > 0;
     const removeAdultPassword = req.body?.removeAdultPassword === true;
     const hasBrandName = typeof req.body?.brandName === 'string';
@@ -3124,6 +3152,7 @@ async function startServer() {
       !hasPublicCatalogTitle &&
       !hasAdultVisibility &&
       !hasAdultLockType &&
+      !hasAdultRequireCode &&
       !hasAdultSecret &&
       !removeAdultPassword &&
       !hasBrandName &&
@@ -3164,6 +3193,10 @@ async function startServer() {
       req.body.adultLockType !== 'password'
     ) {
       res.status(400).json({ error: 'Type de code 18+ invalide.' });
+      return;
+    }
+    if (hasAdultRequireCode && typeof req.body.adultRequireCode !== 'boolean') {
+      res.status(400).json({ error: 'Paramètre adultRequireCode invalide.' });
       return;
     }
 
@@ -3212,6 +3245,14 @@ async function startServer() {
     }
     if (hasAdultLockType) {
       nextSettings.adultLockType = req.body.adultLockType as LockType;
+    }
+    if (hasAdultRequireCode) {
+      const nextRequired = req.body.adultRequireCode as boolean;
+      const wasRequired = prevSettings?.adultRequireCode !== false;
+      nextSettings.adultRequireCode = nextRequired;
+      if (nextRequired && !wasRequired) {
+        nextSettings.adultSecretVersion = (prevSettings?.adultSecretVersion ?? 0) + 1;
+      }
     }
 
     if (removeAdultPassword) {
@@ -3972,10 +4013,12 @@ async function startServer() {
 
     let folderTitle: string | null = null;
     let entries: Array<{ id: string; title: string; url: string }> = [];
+    let hadPartialError = false;
     try {
       const fetched = await fetchGoogleDriveFolderContents(driveFolderId);
       folderTitle = fetched.folderTitle;
       entries = fetched.entries;
+      hadPartialError = fetched.hadPartialError;
     } catch (err) {
       res.status(502).json({
         error:
@@ -3986,6 +4029,37 @@ async function startServer() {
       return;
     }
 
+    const folderDedupKeys = new Set<string>();
+    const parsedEntries: Array<{
+      entry: { id: string; title: string; url: string };
+      parsedEntry: ParsedExternalMedia;
+      dedupKey: string | null;
+    }> = [];
+    for (const entry of entries) {
+      const parsedEntry = parseExternalMediaUrl(entry.url, 'auto', entry.title);
+      if (!parsedEntry) continue;
+      const dedupKey = getExternalDedupKey(parsedEntry.externalUrl);
+      if (dedupKey) folderDedupKeys.add(dedupKey);
+      parsedEntries.push({ entry, parsedEntry, dedupKey });
+    }
+
+    // Remove deleted Drive files (only when the full crawl completed cleanly) and deduplicate duplicates in groupItems
+    const removed: StoredFileRecord[] = [];
+    const removedIdSet = new Set<string>();
+    const seenInGroup = new Set<string>();
+    for (const item of groupItems) {
+      const itemKey = item.externalUrl ? getExternalDedupKey(item.externalUrl) : null;
+      const isDuplicateInGroup = Boolean(itemKey && seenInGroup.has(itemKey));
+      const isMissingFromDrive =
+        !hadPartialError && Boolean(itemKey && !folderDedupKeys.has(itemKey));
+      if (isDuplicateInGroup || isMissingFromDrive) {
+        removed.push(item);
+        removedIdSet.add(item.id);
+      } else if (itemKey) {
+        seenInGroup.add(itemKey);
+      }
+    }
+
     const targetFolder = template.folder || sanitizeFolderName(folderTitle || 'Général');
     const sourceGroupTitle = template.sourceGroupTitle || (folderTitle ? sanitizeFolderName(folderTitle) : undefined);
     const isAdultFlag = Boolean(template.isAdult);
@@ -3993,11 +4067,8 @@ async function startServer() {
     const created: StoredFileRecord[] = [];
     let skippedDuplicates = 0;
 
-    for (const entry of entries) {
+    for (const { entry, parsedEntry, dedupKey } of parsedEntries) {
       if (created.length >= 200) break;
-      const parsedEntry = parseExternalMediaUrl(entry.url, 'auto', entry.title);
-      if (!parsedEntry) continue;
-      const dedupKey = getExternalDedupKey(parsedEntry.externalUrl);
       if (dedupKey && existingKeys.has(dedupKey)) {
         skippedDuplicates += 1;
         continue;
@@ -4026,14 +4097,43 @@ async function startServer() {
       });
     }
 
-    if (created.length > 0) {
-      store.files.push(...created);
+    if (created.length > 0 || removed.length > 0) {
+      const removedSnapshots: Array<{ idx: number; file: StoredFileRecord }> = [];
+      if (removedIdSet.size > 0) {
+        for (let i = store.files.length - 1; i >= 0; i--) {
+          if (removedIdSet.has(store.files[i].id)) {
+            removedSnapshots.push({ idx: i, file: store.files[i] });
+            store.files.splice(i, 1);
+          }
+        }
+      }
+      const prevSeriesMeta = store.ownerSettings?.[uid]?.seriesMeta
+        ? JSON.parse(JSON.stringify(store.ownerSettings[uid].seriesMeta))
+        : undefined;
+      if (removedIdSet.size > 0 && store.ownerSettings?.[uid]?.seriesMeta) {
+        const meta = store.ownerSettings[uid].seriesMeta!;
+        for (const [k, entry] of Object.entries(meta)) {
+          if (entry.coverFileId && removedIdSet.has(entry.coverFileId)) {
+            delete entry.coverFileId;
+            if (!entry.synopsis) delete meta[k];
+          }
+        }
+      }
+      if (created.length > 0) {
+        store.files.push(...created);
+      }
       try {
         await persistStore();
       } catch (err) {
         for (const r of created) {
           const idx = store.files.findIndex((f) => f.id === r.id);
           if (idx !== -1) store.files.splice(idx, 1);
+        }
+        for (const snap of removedSnapshots.reverse()) {
+          store.files.splice(Math.min(snap.idx, store.files.length), 0, snap.file);
+        }
+        if (prevSeriesMeta && store.ownerSettings?.[uid]) {
+          store.ownerSettings[uid].seriesMeta = prevSeriesMeta;
         }
         res.status(502).json({ error: getFriendlyS3WriteError(err) });
         return;
@@ -4042,8 +4142,11 @@ async function startServer() {
 
     res.json({
       added: created.length,
+      removed: removed.length,
+      removedIds: removed.map((f) => f.id),
       skippedDuplicates,
       totalInFolder: entries.length,
+      partialSync: hadPartialError,
       storage: computeSharedStorageSummary(),
       files: created.map((f) => serializeOwnerFile(f, uid, nowMs)),
     });
@@ -4085,6 +4188,7 @@ async function startServer() {
         ownerDisplayName: ownerSettings?.ownerDisplayName || undefined,
         publicCatalogTitle: ownerSettings?.publicCatalogTitle || undefined,
         adultVisibility: ownerSettings?.adultVisibility || 'visible_locked',
+        adultRequireCode: isAdultCodeRequired(uid),
       },
       seriesMeta: getOwnerSeriesMeta(uid),
       externalFiles,
@@ -4204,6 +4308,10 @@ async function startServer() {
       }
       if (s.adultVisibility === 'visible_locked' || s.adultVisibility === 'hidden') {
         nextSettings.adultVisibility = s.adultVisibility;
+        settingsRestored = true;
+      }
+      if (typeof s.adultRequireCode === 'boolean') {
+        nextSettings.adultRequireCode = s.adultRequireCode;
         settingsRestored = true;
       }
     }
@@ -4945,14 +5053,14 @@ async function startServer() {
       activeFilesCount = store.files.filter((f) => {
         if (!openUids.has(f.ownerUid)) return false;
         const adultMeta = getOwnerAdultMeta(f.ownerUid);
-        return adultMeta.adultVisibility !== 'hidden' || !f.isAdult;
+        return !adultMeta.adultRequireCode || adultMeta.adultVisibility !== 'hidden' || !f.isAdult;
       }).length;
     } else {
       const adultMeta = getOwnerAdultMeta(share.ownerUid);
       activeFilesCount = store.files.filter(
         (f) =>
           f.ownerUid === share.ownerUid &&
-          (adultMeta.adultVisibility !== 'hidden' || !f.isAdult),
+          (!adultMeta.adultRequireCode || adultMeta.adultVisibility !== 'hidden' || !f.isAdult),
       ).length;
     }
 
@@ -5098,6 +5206,7 @@ async function startServer() {
     if (isUnifiedShareSlug(slug)) {
       const openUids = getOpenAccessOwnerUids();
       const configuredUids = openUids.filter((uid) => {
+        if (!isAdultCodeRequired(uid)) return false;
         const s = store.ownerSettings?.[uid];
         return Boolean(s?.adultSecretSalt && s?.adultSecretHash);
       });
@@ -5251,12 +5360,15 @@ async function startServer() {
     const sharedFiles = ownerFiles
       .filter((f) => {
         if (!f.isAdult) return true;
+        if (!isAdultCodeRequired(f.ownerUid)) return true;
         if (verifyAdultSessionToken(adultHeader, share, f.ownerUid)) return true;
         return getOwnerAdultMeta(f.ownerUid).adultVisibility !== 'hidden';
       })
       .map((f) => {
         const isAdultFile = Boolean(f.isAdult);
-        const ownerAdultUnlocked = verifyAdultSessionToken(adultHeader, share, f.ownerUid);
+        const ownerRequiresAdultCode = isAdultCodeRequired(f.ownerUid);
+        const ownerAdultUnlocked =
+          !ownerRequiresAdultCode || verifyAdultSessionToken(adultHeader, share, f.ownerUid);
         const isLockedAdult = isAdultFile && !ownerAdultUnlocked;
         if (isLockedAdult) {
           return {
@@ -5303,8 +5415,9 @@ async function startServer() {
             slug: share.slug,
             shareId: share.id,
             secretVersion: share.secretVersion,
-            adultUnlocked: isAdultFile ? true : undefined,
-            adultSecretVersion: isAdultFile ? getOwnerAdultVersion(f.ownerUid) : undefined,
+            adultUnlocked: isAdultFile && ownerRequiresAdultCode ? true : undefined,
+            adultSecretVersion:
+              isAdultFile && ownerRequiresAdultCode ? getOwnerAdultVersion(f.ownerUid) : undefined,
             fileId: f.id,
             exp: now + 60 * 60 * 1000,
           }),
@@ -5330,20 +5443,29 @@ async function startServer() {
     }
 
     const adultMetas = openUids.map((uid) => getOwnerAdultMeta(uid));
-    const hasAdultPassword = adultMetas.some((m) => m.hasAdultPassword);
-    const adultLockType: LockType = adultMetas.some(
+    const adultOwnerUids = Array.from(
+      new Set(ownerFiles.filter((f) => Boolean(f.isAdult)).map((f) => f.ownerUid)),
+    );
+    const hasLockedAdult = sharedFiles.some((f) => f.isLockedAdult);
+    const protectedAdultMetas = adultMetas.filter((m) => m.adultRequireCode);
+    const adultRequireCode = protectedAdultMetas.length > 0;
+    const hasAdultPassword = protectedAdultMetas.some((m) => m.hasAdultPassword);
+    const adultLockType: LockType = protectedAdultMetas.some(
       (m) => m.hasAdultPassword && m.adultLockType === 'password',
     )
       ? 'password'
       : 'pin';
-    const adultVisibility: AdultVisibility = adultMetas.some(
+    const adultVisibility: AdultVisibility = protectedAdultMetas.some(
       (m) => m.adultVisibility === 'visible_locked',
     )
       ? 'visible_locked'
       : 'hidden';
-    const adultUnlocked = openUids.some((uid) =>
-      verifyAdultSessionToken(adultHeader, share, uid),
-    );
+    const adultUnlocked =
+      adultOwnerUids.length > 0
+        ? adultOwnerUids.every(
+            (uid) => !isAdultCodeRequired(uid) || verifyAdultSessionToken(adultHeader, share, uid),
+          )
+        : !adultRequireCode;
 
     res.json({
       brandName: getSiteBrandName(),
@@ -5355,8 +5477,10 @@ async function startServer() {
       antiCapture: openUids.some((uid) => isAntiCaptureEnabled(uid)),
       adultVisibility,
       adultLockType,
+      adultRequireCode,
       hasAdultPassword,
       hasAdultContent,
+      hasLockedAdult,
       adultCount,
       adultUnlocked,
       seriesMeta: safeSeriesMeta,
@@ -5495,7 +5619,7 @@ async function startServer() {
       return;
     }
 
-    if (file.isAdult) {
+    if (file.isAdult && isAdultCodeRequired(file.ownerUid)) {
       const ownerSettings = store.ownerSettings?.[file.ownerUid];
       const currentAdultVersion = ownerSettings?.adultSecretVersion ?? 0;
       const hasAdultSecret = Boolean(ownerSettings?.adultSecretSalt && ownerSettings?.adultSecretHash);

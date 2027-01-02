@@ -32,6 +32,7 @@ export interface AdultSettingsSummary {
   hasAdultPassword: boolean;
   adultLockType: LockType;
   adultVisibility: AdultVisibility;
+  adultRequireCode?: boolean;
 }
 
 export interface VaultFile {

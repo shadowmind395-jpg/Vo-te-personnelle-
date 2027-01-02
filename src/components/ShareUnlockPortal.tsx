@@ -203,6 +203,7 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
   const [hasAdultContent, setHasAdultContent] = useState(false);
   const [adultCount, setAdultCount] = useState(0);
   const [adultUnlocked, setAdultUnlocked] = useState(false);
+  const [hasLockedAdult, setHasLockedAdult] = useState(false);
   const [showAdultUnlockModal, setShowAdultUnlockModal] = useState(false);
 
   const [files, setFiles] = useState<SharedFileItem[]>([]);
@@ -341,7 +342,12 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
       setHasAdultContent(Boolean(data.hasAdultContent));
       setAdultCount(typeof data.adultCount === 'number' ? data.adultCount : 0);
       setAdultUnlocked(Boolean(data.adultUnlocked));
-      if (!data.adultUnlocked && effectiveAdultToken) {
+      setHasLockedAdult(
+        typeof data.hasLockedAdult === 'boolean'
+          ? data.hasLockedAdult
+          : Array.isArray(data.files) && data.files.some((f: SharedFileItem) => Boolean(f.isLockedAdult)),
+      );
+      if (!data.adultUnlocked && !data.adultRequireCode && effectiveAdultToken) {
         setAdultToken(null);
       }
     } catch {
@@ -450,8 +456,14 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
     return Array.from(set).sort((a, b) => naturalCompare(a, b));
   }, [files]);
 
+  const hasOpenAdultFiles = useMemo(
+    () => files.some((f) => f.isAdult && !f.isLockedAdult),
+    [files],
+  );
   const showAdultTab =
-    adultUnlocked || (hasAdultContent && adultVisibility === 'visible_locked');
+    hasOpenAdultFiles ||
+    adultUnlocked ||
+    (hasAdultContent && adultVisibility === 'visible_locked');
   const showSubtleAdultUnlock =
     !adultUnlocked && hasAdultContent && adultVisibility === 'hidden';
 
@@ -958,7 +970,7 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
                 <span className="hidden sm:inline">Privé</span>
               </button>
             )}
-            {adultUnlocked && (
+            {adultUnlocked && Boolean(adultToken) && (
               <button
                 type="button"
                 onClick={() => void handleRelockAdult()}
@@ -1313,7 +1325,7 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
           )}
 
         {/* Banner when viewing locked 18+ tab */}
-        {categoryFilter === 'adult' && !adultUnlocked && (
+        {categoryFilter === 'adult' && hasLockedAdult && (
           <div className="mb-5 bg-[var(--mp-surface)] border border-[#E63946]/35 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-xl bg-[#E63946]/15 text-[var(--mp-crimson)] flex items-center justify-center shrink-0">
@@ -1419,7 +1431,7 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
                     : 'bg-[var(--mp-surface)] text-[var(--mp-crimson)] border border-[#E63946]/35 hover:bg-[#E63946]/10'
                 }`}
               >
-                {adultUnlocked ? <LockOpen className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                {!hasLockedAdult ? <LockOpen className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
                 <span>18+ ({adultCount})</span>
               </button>
             )}

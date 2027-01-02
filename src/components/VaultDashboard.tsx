@@ -21,6 +21,7 @@ import {
   LayoutGrid,
   List,
   Lock,
+  LockOpen,
   LogOut,
   Minimize2,
   Music,
@@ -222,10 +223,13 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     hasAdultPassword: false,
     adultLockType: 'pin',
     adultVisibility: 'visible_locked',
+    adultRequireCode: true,
   });
   const [adultLockTypeInput, setAdultLockTypeInput] = useState<LockType>('pin');
   const [adultVisibilityInput, setAdultVisibilityInput] =
     useState<AdultVisibility>('visible_locked');
+  const [adultRequireCodeInput, setAdultRequireCodeInput] = useState<boolean>(true);
+  const [togglingAdultRequireCode, setTogglingAdultRequireCode] = useState<boolean>(false);
   const [adultSecretInput, setAdultSecretInput] = useState('');
   const [savingAdultSettings, setSavingAdultSettings] = useState(false);
   const [adultSavedMsg, setAdultSavedMsg] = useState<string | null>(null);
@@ -295,6 +299,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
         setAdultVisibilityInput(
           meta.adultVisibility === 'hidden' ? 'hidden' : 'visible_locked',
         );
+        setAdultRequireCodeInput(meta.adultRequireCode !== false);
       }
 
       const desiredAllowDownloads = profile.allowDownloads !== false;
@@ -1378,6 +1383,51 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     }
   };
 
+  const handleToggleAdultRequireCode = async (nextRequired: boolean) => {
+    if (nextRequired === adultRequireCodeInput || togglingAdultRequireCode) return;
+    const previous = adultRequireCodeInput;
+    setAdultRequireCodeInput(nextRequired);
+    setTogglingAdultRequireCode(true);
+    setAdultSavedMsg(null);
+    setAdultErrorMsg(null);
+    setErrorMsg(null);
+    try {
+      const token = await getIdToken();
+      const res = await fetch('/api/vault/settings', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ adultRequireCode: nextRequired }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAdultRequireCodeInput(previous);
+        const msg = data.error || 'Impossible de modifier le verrouillage 18+.';
+        setAdultErrorMsg(msg);
+        setErrorMsg(msg);
+        return;
+      }
+      if (data.adultSettings) {
+        const meta = data.adultSettings as AdultSettingsSummary;
+        setAdultSettings(meta);
+        setAdultRequireCodeInput(meta.adultRequireCode !== false);
+      }
+      setAdultSavedMsg(
+        nextRequired
+          ? 'Code 18+ activé : les contenus 18+ demandent à nouveau un code.'
+          : 'Code 18+ désactivé : tous les contenus 18+ de ce compte sont lisibles sans code.',
+      );
+    } catch {
+      setAdultRequireCodeInput(previous);
+      setAdultErrorMsg('Erreur réseau.');
+      setErrorMsg('Erreur réseau lors de la mise à jour du code 18+.');
+    } finally {
+      setTogglingAdultRequireCode(false);
+    }
+  };
+
   const handleRemoveAdultPassword = async () => {
     setSavingAdultSettings(true);
     setAdultSavedMsg(null);
@@ -1566,7 +1616,10 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     setRefreshingDriveKey(keys[0]);
     setDriveRefreshMsg(null);
     let totalAdded = 0;
+    let totalRemoved = 0;
     let totalSkipped = 0;
+    let totalInFolderLast: number | null = null;
+    let hadPartialSync = false;
     let lastError: string | null = null;
     try {
       const token = await getIdToken();
@@ -1584,22 +1637,48 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
           lastError = data.error || 'Impossible d’actualiser ce dossier Drive.';
           continue;
         }
-        if (Array.isArray(data.files) && data.files.length > 0) {
-          setFiles((prev) => [...(data.files as VaultFile[]), ...prev]);
+        const removedIds = Array.isArray(data.removedIds)
+          ? new Set(data.removedIds as string[])
+          : null;
+        const addedFiles = Array.isArray(data.files) ? (data.files as VaultFile[]) : [];
+        if ((removedIds && removedIds.size > 0) || addedFiles.length > 0) {
+          setFiles((prev) => {
+            const kept = removedIds && removedIds.size > 0
+              ? prev.filter((f) => !removedIds.has(f.id))
+              : prev;
+            return addedFiles.length > 0 ? [...addedFiles, ...kept] : kept;
+          });
         }
         if (data.storage && typeof data.storage === 'object') {
           setStorageSummary(data.storage as StorageSummary);
         }
         totalAdded += Number(data.added || 0);
+        totalRemoved += Number(data.removed || 0);
         totalSkipped += Number(data.skippedDuplicates || 0);
+        if (typeof data.totalInFolder === 'number') {
+          totalInFolderLast = data.totalInFolder;
+        }
+        if (data.partialSync) hadPartialSync = true;
       }
-      if (lastError && totalAdded === 0 && totalSkipped === 0) {
+      if (lastError && totalAdded === 0 && totalRemoved === 0 && totalSkipped === 0) {
         setDriveRefreshMsg(lastError);
+      } else if (totalAdded > 0 || totalRemoved > 0) {
+        const parts: string[] = [];
+        if (totalAdded > 0) {
+          parts.push(`${totalAdded} ajouté${totalAdded > 1 ? 's' : ''}`);
+        }
+        if (totalRemoved > 0) {
+          parts.push(`${totalRemoved} supprimé${totalRemoved > 1 ? 's' : ''}`);
+        }
+        const totalLabel =
+          totalInFolderLast !== null ? ` · ${totalInFolderLast} sur Drive` : '';
+        const partialNote = hadPartialSync
+          ? ' (synchronisation partielle : suppressions différées)'
+          : '';
+        setDriveRefreshMsg(`Synchronisé : ${parts.join(', ')}${totalLabel}${partialNote}.`);
       } else {
         setDriveRefreshMsg(
-          totalAdded > 0
-            ? `${totalAdded} nouveau${totalAdded > 1 ? 'x' : ''} épisode${totalAdded > 1 ? 's' : ''} ajouté${totalAdded > 1 ? 's' : ''}${totalSkipped > 0 ? ` (${totalSkipped} déjà présent${totalSkipped > 1 ? 's' : ''})` : ''}.`
-            : `Dossier déjà à jour (${totalSkipped} élément${totalSkipped > 1 ? 's' : ''} vérifié${totalSkipped > 1 ? 's' : ''}, aucun doublon).`,
+          `Dossier déjà à jour (${totalSkipped} élément${totalSkipped > 1 ? 's' : ''} vérifié${totalSkipped > 1 ? 's' : ''}, aucun doublon).`,
         );
       }
     } catch (err) {
@@ -2079,6 +2158,34 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   />
                   <span>18+</span>
                 </label>
+
+                <button
+                  type="button"
+                  disabled={togglingAdultRequireCode}
+                  onClick={() => void handleToggleAdultRequireCode(!adultRequireCodeInput)}
+                  title={
+                    adultRequireCodeInput
+                      ? 'Cliquez pour désactiver le code 18+ sur ce compte (lecture libre sans code)'
+                      : 'Cliquez pour réactiver le code 18+ sur ce compte (bloqué par défaut)'
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap disabled:opacity-50 ${
+                    adultRequireCodeInput
+                      ? 'bg-rose-50 text-rose-700 border-rose-300 hover:bg-rose-100'
+                      : 'bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100'
+                  }`}
+                >
+                  {adultRequireCodeInput ? (
+                    <>
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>Code 18+ : Activé</span>
+                    </>
+                  ) : (
+                    <>
+                      <LockOpen className="w-3.5 h-3.5" />
+                      <span>Code 18+ : Désactivé</span>
+                    </>
+                  )}
+                </button>
 
                 <button
                   type="button"
@@ -3824,13 +3931,53 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 </div>
                 <span
                   className={`px-2.5 py-1 text-[11px] font-semibold rounded-full shrink-0 ${
-                    adultSettings.hasAdultPassword
+                    !adultRequireCodeInput
                       ? 'bg-emerald-100 text-emerald-700'
-                      : 'bg-amber-100 text-amber-800'
+                      : adultSettings.hasAdultPassword
+                        ? 'bg-rose-100 text-rose-700'
+                        : 'bg-amber-100 text-amber-800'
                   }`}
                 >
-                  {adultSettings.hasAdultPassword ? 'Actif' : 'À configurer'}
+                  {!adultRequireCodeInput
+                    ? 'Libre (sans code)'
+                    : adultSettings.hasAdultPassword
+                      ? 'Code actif'
+                      : 'À configurer'}
                 </span>
+              </div>
+
+              <div>
+                <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Demander un code pour les contenus 18+ (par défaut : bloqué)
+                </span>
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                  <button
+                    type="button"
+                    disabled={togglingAdultRequireCode}
+                    onClick={() => void handleToggleAdultRequireCode(true)}
+                    className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium rounded-md transition-colors ${
+                      adultRequireCodeInput
+                        ? 'bg-white text-rose-700 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Code requis (bloqué)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={togglingAdultRequireCode}
+                    onClick={() => void handleToggleAdultRequireCode(false)}
+                    className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium rounded-md transition-colors ${
+                      !adultRequireCodeInput
+                        ? 'bg-white text-emerald-700 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <LockOpen className="w-3.5 h-3.5" />
+                    <span>Sans code (libre)</span>
+                  </button>
+                </div>
               </div>
 
               <div>

@@ -356,7 +356,7 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
                 disabled={refreshingDrive}
                 onClick={() => void onRefreshDriveFolder()}
                 aria-label="Actualiser le dossier Google Drive"
-                title="Actualiser le dossier Drive (ajoute seulement les nouveaux épisodes)"
+                title="Actualiser le dossier Drive (ajoute les nouveaux et retire ceux supprimés sur Drive)"
                 className="inline-flex items-center gap-1.5 px-2.5 py-2 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 rounded-lg transition-colors"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${refreshingDrive ? 'animate-spin' : ''}`} />
