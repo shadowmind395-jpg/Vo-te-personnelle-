@@ -226,9 +226,29 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
   const handleToggleFullscreen = () => {
     if (!document.fullscreenElement) {
-      viewportRef.current?.requestFullscreen?.().catch(() => {});
+      const el = viewportRef.current || document.documentElement;
+      if (el.requestFullscreen) {
+        void el.requestFullscreen().catch(() => {});
+      } else if ((el as any).webkitRequestFullscreen) {
+        (el as any).webkitRequestFullscreen();
+      }
+      // Attempt screen orientation lock to landscape if supported
+      try {
+        if (screen.orientation && typeof (screen.orientation as any).lock === 'function') {
+          void (screen.orientation as any).lock('landscape').catch(() => {});
+        }
+      } catch {
+        // Ignore orientation lock restrictions
+      }
       setImmersiveMode(true);
     } else {
+      try {
+        if (screen.orientation && typeof (screen.orientation as any).unlock === 'function') {
+          screen.orientation.unlock();
+        }
+      } catch {
+        // Ignore
+      }
       document.exitFullscreen?.().catch(() => {});
       setImmersiveMode(false);
     }
@@ -777,31 +797,9 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
           if (effectivePreviewKind === 'embed') {
             const isVideoEmbed = item.category === 'video';
             return (
-              <div className="w-full h-full flex flex-col items-center justify-between p-0 sm:p-3 gap-2 overflow-hidden bg-[#07090d]">
-                <div className="flex-1 min-h-0 w-full flex items-center justify-center p-0 sm:p-2">
-                  <div
-                    className={`relative overflow-hidden bg-black ${
-                      isVideoEmbed
-                        ? 'w-full max-w-5xl aspect-video max-h-full rounded-none sm:rounded-xl border-y sm:border border-[#232938] shadow-2xl'
-                        : 'w-full h-full rounded-none sm:rounded-xl border-0 sm:border border-slate-800'
-                    }`}
-                  >
-                    {item.sourceType === 'gdrive' && (
-                      <div
-                        className={
-                          isVideoEmbed
-                            ? 'absolute top-2 right-2 w-12 h-11 z-30 rounded-lg bg-black/95 border border-white/10 flex items-center justify-center text-[10px] font-bold tracking-wider text-white/50 select-none cursor-default'
-                            : 'absolute top-0 right-0 w-28 h-16 z-30 cursor-default'
-                        }
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          e.preventDefault();
-                        }}
-                        title="Lecture sécurisée"
-                      >
-                        {isVideoEmbed ? 'HD' : null}
-                      </div>
-                    )}
+              <div className="w-full h-full flex flex-col items-center justify-between p-0 overflow-hidden bg-black">
+                <div className="flex-1 min-h-0 w-full flex items-center justify-center p-0">
+                  <div className="relative w-full h-full overflow-hidden bg-black">
                     <iframe
                       key={`${item.id}-${retryToken}`}
                       src={item.externalEmbedUrl || item.inlineUrl}
@@ -811,6 +809,14 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                       referrerPolicy="no-referrer"
                       className="w-full h-full border-0 bg-black"
                     />
+                    <div
+                      className="absolute top-0 right-0 w-36 h-20 z-40 bg-transparent cursor-default"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                      }}
+                      title="Lecture sécurisée"
+                    />
                   </div>
                 </div>
                 <div className="w-full max-w-5xl flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 bg-[#121620] border-t sm:border border-[#232938] rounded-none sm:rounded-xl shrink-0">
@@ -818,16 +824,6 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                     <span className="px-2 py-0.5 text-[10px] font-semibold bg-[#E63946]/20 text-[#F3F4F6] border border-[#E63946]/40 rounded shrink-0">
                       {formatFileSizeOrSource(item.size, item.sourceType)}
                     </span>
-                    {isGdriveFile && isVideoEmbed && item.previewKind === 'video' && !autoVideoFailed && (
-                      <button
-                        type="button"
-                        onClick={() => setGdriveReaderMode('video')}
-                        className="px-2 py-1 text-[11px] font-medium text-slate-100 bg-[#1B202C] hover:bg-[#252C3D] border border-[#2C3448] rounded-lg transition-colors"
-                        title="Revenir au lecteur vidéo épuré"
-                      >
-                        Lecteur épuré
-                      </button>
-                    )}
                     {isGdriveFile && (item.category === 'webtoon' || item.category === 'manga' || item.category === 'document') && (
                       <>
                         <button
@@ -895,6 +891,9 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                   nextChapterTitle={nextChapterTitle}
                   onNextChapter={handleNextChapter}
                   onProgressUpdated={onProgressUpdated}
+                  onQuotaExceeded={
+                    isGdriveFile ? () => setGdriveReaderMode('embed') : undefined
+                  }
                 />
               </div>
             );
@@ -921,6 +920,9 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                   nextChapterTitle={nextChapterTitle}
                   onNextChapter={handleNextChapter}
                   onProgressUpdated={onProgressUpdated}
+                  onQuotaExceeded={
+                    isGdriveFile ? () => setGdriveReaderMode('embed') : undefined
+                  }
                 />
               </div>
             );
@@ -1228,8 +1230,54 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
 
             {/* Advanced video control bar with direct seek scrubber */}
             <div className="w-full max-w-3xl flex flex-col gap-2 px-3 py-2.5 bg-slate-900 border border-slate-800 rounded-xl shrink-0">
+              <div className="flex items-center justify-between gap-3 w-full">
+                <button
+                  type="button"
+                  onClick={handleTogglePlay}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-xl transition-colors"
+                >
+                  {isPlaying ? (
+                    <span className="w-3.5 h-3.5 flex items-center justify-center font-bold">❚❚</span>
+                  ) : (
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                  )}
+                  <span>{isPlaying ? 'Pause' : 'Lecture'}</span>
+                </button>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleToggleFullscreen}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-slate-800 hover:bg-slate-700 rounded-xl transition-colors"
+                    title="Basculer en mode paysage / plein écran"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    <span>Paysage</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!hasPrev}
+                    onClick={() => hasPrev && onChangeIndex(prevTargetIndex)}
+                    className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed rounded-xl transition-colors"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    <span>Ép. préc.</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasNext}
+                    onClick={() => hasNext && onChangeIndex(nextTargetIndex)}
+                    className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-35 disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed rounded-xl transition-colors"
+                  >
+                    <span>Ép. suiv.</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
               {videoDuration > 0 && (
-                <div className="flex items-center gap-2.5 w-full">
+                <div className="flex items-center gap-2.5 w-full pt-1 border-t border-slate-800/80">
                   <span className="text-[11px] font-mono text-slate-300 tabular-nums w-11 text-right shrink-0">
                     {formatDuration(videoCurrentTime)}
                   </span>
@@ -1271,126 +1319,6 @@ export const MediaPreviewModal: React.FC<MediaPreviewModalProps> = ({
                   </span>
                 </div>
               )}
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleTogglePlay}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors"
-                  title={isPlaying ? 'Pause' : 'Lecture'}
-                >
-                  {isPlaying ? (
-                    <span className="w-3.5 h-3.5 flex items-center justify-center font-bold">❚❚</span>
-                  ) : (
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                  )}
-                  <span>{isPlaying ? 'Pause' : 'Lecture'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSeekBy(-10)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors tabular-nums"
-                  title="Reculer de 10 secondes"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>-10s</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSeekBy(10)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors tabular-nums"
-                  title="Avancer de 10 secondes"
-                >
-                  <span>+10s</span>
-                  <RotateCw className="w-3.5 h-3.5" />
-                </button>
-
-                <div className="hidden sm:flex items-center gap-0.5 ml-1 bg-slate-950/60 border border-slate-800 rounded-lg p-0.5">
-                  {SPEED_OPTIONS.map((rate) => (
-                    <button
-                      key={rate}
-                      type="button"
-                      onClick={() => setPlaybackRate(rate)}
-                      className={`px-2 py-1 text-[11px] font-semibold rounded-md transition-colors tabular-nums ${
-                        playbackRate === rate
-                          ? 'bg-blue-600 text-white'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      {rate}x
-                    </button>
-                  ))}
-                </div>
-
-                <select
-                  aria-label="Vitesse de lecture"
-                  value={playbackRate}
-                  onChange={(e) => setPlaybackRate(Number(e.target.value))}
-                  className="sm:hidden px-2 py-1.5 text-xs font-medium bg-slate-800 text-white border border-slate-700 rounded-lg"
-                >
-                  {SPEED_OPTIONS.map((rate) => (
-                    <option key={rate} value={rate}>
-                      {rate}x
-                    </option>
-                  ))}
-                </select>
-
-                {subtitleUrl && (
-                  <button
-                    type="button"
-                    onClick={() => setSubtitlesEnabled((s) => !s)}
-                    title={subtitlesEnabled ? 'Masquer les sous-titres' : 'Afficher les sous-titres'}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
-                      subtitlesEnabled
-                        ? 'bg-emerald-600/25 text-emerald-300 border border-emerald-500/40'
-                        : 'bg-slate-800 text-slate-400'
-                    }`}
-                  >
-                    <Subtitles className="w-3.5 h-3.5" />
-                    <span>CC</span>
-                  </button>
-                )}
-
-                {isGdriveFile && (
-                  <button
-                    type="button"
-                    onClick={() => setGdriveReaderMode('embed')}
-                    className="px-2.5 py-1.5 text-[11px] font-medium text-slate-300 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors"
-                    title="Basculer sur le lecteur de secours (0 Mo serveur)"
-                  >
-                    Lecteur alternatif
-                  </button>
-                )}
-
-                {resumedNotice && (
-                  <span className="hidden md:inline-block ml-2 text-[11px] font-medium text-emerald-400 tabular-nums">
-                    {resumedNotice}
-                  </span>
-                )}
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={!hasPrev}
-                  onClick={() => hasPrev && onChangeIndex(prevTargetIndex)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:cursor-not-allowed rounded-lg transition-colors"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                  <span>Ép. préc.</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!hasNext}
-                  onClick={() => hasNext && onChangeIndex(nextTargetIndex)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-35 disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed rounded-lg transition-colors"
-                >
-                  <span>Ép. suiv.</span>
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              </div>
             </div>
           </div>
         ) : effectivePreviewKind === 'audio' && !mediaErrorMsg ? (

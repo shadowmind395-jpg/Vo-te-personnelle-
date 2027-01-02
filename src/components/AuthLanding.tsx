@@ -8,6 +8,7 @@ import type { PublicCatalogSummary } from '../types';
 interface AuthLandingProps {
   onSignIn: () => Promise<void>;
   onOpenShareSlug: (slug: string) => void;
+  onBackToCatalog?: () => void;
   signingIn: boolean;
   authError: string | null;
 }
@@ -15,6 +16,7 @@ interface AuthLandingProps {
 export const AuthLanding: React.FC<AuthLandingProps> = ({
   onSignIn,
   onOpenShareSlug,
+  onBackToCatalog,
   signingIn,
   authError,
 }) => {
@@ -175,7 +177,7 @@ export const AuthLanding: React.FC<AuthLandingProps> = ({
                 </div>
               )}
 
-              <div className="mt-7 flex flex-wrap items-center gap-4">
+              <div className="mt-7 flex flex-wrap items-center gap-3">
                 <button
                   type="button"
                   onClick={onSignIn}
@@ -189,6 +191,16 @@ export const AuthLanding: React.FC<AuthLandingProps> = ({
                       : 'Connexion éditeur autorisé'}
                   </span>
                 </button>
+                {onBackToCatalog && (
+                  <button
+                    type="button"
+                    onClick={onBackToCatalog}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>Voir MythosPanel</span>
+                  </button>
+                )}
               </div>
 
               {authError && (

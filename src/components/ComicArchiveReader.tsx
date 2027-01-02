@@ -24,6 +24,7 @@ interface ComicArchiveReaderProps {
   nextChapterTitle?: string;
   onNextChapter?: () => void;
   onProgressUpdated?: (fileId: string) => void;
+  onQuotaExceeded?: () => void;
 }
 
 interface ExtractedPage {
@@ -65,6 +66,7 @@ export const ComicArchiveReader: React.FC<ComicArchiveReaderProps> = ({
   nextChapterTitle,
   onNextChapter,
   onProgressUpdated,
+  onQuotaExceeded,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [pages, setPages] = useState<ExtractedPage[]>([]);
@@ -96,6 +98,10 @@ export const ComicArchiveReader: React.FC<ComicArchiveReaderProps> = ({
 
     fetchWithProxyFallback(inlineUrl, { signal: controller.signal })
       .then(async (res) => {
+        if (res.status === 429 && onQuotaExceeded) {
+          onQuotaExceeded();
+          throw new Error('__quota_fallback__');
+        }
         if (!res.ok) throw new Error(getArchiveHttpError(res.status));
         return res.arrayBuffer();
       })
@@ -153,6 +159,7 @@ export const ComicArchiveReader: React.FC<ComicArchiveReaderProps> = ({
       })
       .catch((err) => {
         if (!active || (err instanceof Error && err.name === 'AbortError')) return;
+        if (err instanceof Error && err.message === '__quota_fallback__') return;
         setError(
           err instanceof Error && err.message
             ? err.message

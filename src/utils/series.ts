@@ -277,11 +277,16 @@ function parseNameCore(originalName: string, folder: string): ParsedSeriesInfo {
   // 2) Standard single-episode / single-chapter / season+special patterns
   const patterns: Array<{
     regex: RegExp;
-    kind: 'se' | 'es' | 'oav' | 'ep' | 'ch' | 'tome' | 'vol' | 'part' | 'num';
+    kind: 'se' | 'es' | 'oav' | 'special_only' | 'ep' | 'ch' | 'tome' | 'vol' | 'part' | 'num';
   }> = [
     // S01E02, SO1E02, S1 E2, S01E02VF
     {
       regex: /^(.*?)(?:[\s\-–—._:|]+)?\bs(?:aison|eason)?\s*[0o]?\s*(\d{1,2})\s*[-._\s]*e(?:p(?:isode)?)?\s*0*(\d{1,4})(?:\b|vf|vostfr|[^0-9])/i,
+      kind: 'se',
+    },
+    // Attached S01E02 without separator (e.g. "Bible BlackS01E1")
+    {
+      regex: /^(.*?[a-zà-öø-ÿ])s0*(\d{1,2})e0*(\d{1,4})(?:\b|vf|vostfr|[^0-9])/i,
       kind: 'se',
     },
     // E01 S1, E2 S2, E3 S2VF, Ép 4 Saison 2
@@ -293,6 +298,11 @@ function parseNameCore(originalName: string, folder: string): ParsedSeriesInfo {
     {
       regex: /^(.*?)(?:[\s\-–—._:|]+)?\bs(?:aison|eason)?\s*[0o]?\s*(\d{1,2})\s*[-._\s]+\b(oav|ova|sp[eé]cial|film|movie)\b/i,
       kind: 'oav',
+    },
+    // Standalone OAV / OVA / Film / Movie / Spécial (e.g. "Prison School OAV", "Series Film 1")
+    {
+      regex: /^(.*?)(?:[\s\-–—._:|]+)\b(oav|ova|films?|movies?|sp[eé]cia(?:l|le|les|ux)|hors[\s\-]?s[eé]rie)\b(?:\s*[-.#]?\s*0*(\d{1,3}))?(?:\b|[^0-9])/i,
+      kind: 'special_only',
     },
     // ep 1, épisode 2, épisodes 2, ep.03
     {
@@ -363,6 +373,16 @@ function parseNameCore(originalName: string, folder: string): ParsedSeriesInfo {
       const tag = match[3].toUpperCase().replace('É', 'E');
       episodeNumber = 9000;
       episodeLabel = `S${String(seasonNumber).padStart(2, '0')} ${tag}`;
+    } else if (p.kind === 'special_only') {
+      const rawTag = match[2].toLowerCase();
+      const subNum = match[3] ? parseInt(match[3], 10) : 0;
+      const tag = rawTag.startsWith('film') || rawTag.startsWith('movie')
+        ? 'Film'
+        : rawTag.startsWith('sp') || rawTag.startsWith('hors')
+          ? 'Spécial'
+          : 'OAV';
+      episodeNumber = 9000 + (Number.isFinite(subNum) ? subNum : 0);
+      episodeLabel = subNum > 0 ? `${tag} ${subNum}` : tag;
     } else {
       episodeNumber = parseInt(match[2], 10);
       if (p.kind === 'ch') episodeLabel = `Ch. ${episodeNumber}`;

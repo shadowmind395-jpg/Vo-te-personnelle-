@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { AuthLanding } from './components/AuthLanding';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -30,29 +30,69 @@ function isAllowedEditorUser(u: User): boolean {
   );
 }
 
-function readShareSlugFromLocation(): string | null {
-  if (typeof window === 'undefined') return null;
-  const pathMatch = window.location.pathname.match(/^\/s\/([A-Za-z0-9_-]+)\/?$/);
-  if (pathMatch?.[1]) return pathMatch[1];
+type RouteState =
+  | { mode: 'home'; shareSlug: null }
+  | { mode: 'unified'; shareSlug: null }
+  | { mode: 'admin'; shareSlug: null }
+  | { mode: 'share'; shareSlug: string };
+
+function readRouteFromLocation(): RouteState {
+  if (typeof window === 'undefined') return { mode: 'home', shareSlug: null };
+  const pathname = window.location.pathname;
+  if (/^\/(admin|voute)\/?$/i.test(pathname)) {
+    return { mode: 'admin', shareSlug: null };
+  }
+  if (/^\/mythospanel\/?$/i.test(pathname)) {
+    return { mode: 'unified', shareSlug: null };
+  }
+  const pathMatch = pathname.match(/^\/s\/([A-Za-z0-9_-]+)\/?$/);
+  if (pathMatch?.[1]) {
+    if (pathMatch[1] === 'mythospanel') {
+      return { mode: 'unified', shareSlug: null };
+    }
+    return { mode: 'share', shareSlug: pathMatch[1] };
+  }
   const params = new URLSearchParams(window.location.search);
   const querySlug = params.get('share');
-  if (querySlug && /^[A-Za-z0-9_-]+$/.test(querySlug)) return querySlug;
-  return null;
+  if (querySlug && /^[A-Za-z0-9_-]+$/.test(querySlug)) {
+    if (querySlug === 'mythospanel') {
+      return { mode: 'unified', shareSlug: null };
+    }
+    return { mode: 'share', shareSlug: querySlug };
+  }
+  return { mode: 'home', shareSlug: null };
 }
 
 function VaultApp() {
-  const [shareSlug, setShareSlug] = useState<string | null>(() =>
-    readShareSlugFromLocation(),
-  );
+  const [route, setRoute] = useState<RouteState>(() => readRouteFromLocation());
+  const [unifiedAvailable, setUnifiedAvailable] = useState<boolean | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<VaultProfile | null>(null);
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
+  const refreshUnifiedAvailability = useCallback(async () => {
+    try {
+      const res = await fetch('/api/share/mythospanel/info', { cache: 'no-store' });
+      if (!res.ok) {
+        setUnifiedAvailable(false);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      setUnifiedAvailable(Boolean(data?.exists && data?.isActive && !data?.isExpired));
+    } catch {
+      setUnifiedAvailable(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshUnifiedAvailability();
+  }, [refreshUnifiedAvailability, route.mode, user]);
+
   useEffect(() => {
     const onPopState = () => {
-      setShareSlug(readShareSlugFromLocation());
+      setRoute(readRouteFromLocation());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -86,7 +126,7 @@ function VaultApp() {
           setReadingProgressCloudUser(null);
           setFavoritesCloudUser(null);
           setAuthError(
-            'Accès réservé : seuls les comptes éditeurs autorisés peuvent gérer Voûte. Pour regarder ou lire les contenus, utilisez le lien partagé ci-dessous.',
+            'Accès réservé : seuls les comptes éditeurs autorisés peuvent gérer Voûte. Pour regarder ou lire les contenus, utilisez le catalogue MythosPanel.',
           );
           setAuthReady(true);
           return;
@@ -120,17 +160,30 @@ function VaultApp() {
   }, []);
 
   const navigateToShare = (slug: string) => {
+    if (slug === 'mythospanel') {
+      window.history.pushState({}, '', '/');
+      setRoute({ mode: 'unified', shareSlug: null });
+      return;
+    }
     const nextUrl = `/s/${encodeURIComponent(slug)}`;
     window.history.pushState({}, '', nextUrl);
-    setShareSlug(slug);
+    setRoute({ mode: 'share', shareSlug: slug });
   };
 
-  const exitShareView = () => {
+  const navigateToAdmin = () => {
+    if (window.location.pathname !== '/admin') {
+      window.history.pushState({}, '', '/admin');
+    }
+    setRoute({ mode: 'admin', shareSlug: null });
+  };
+
+  const exitToHome = () => {
     window.history.pushState({}, '', '/');
-    setShareSlug(null);
+    setRoute({ mode: 'home', shareSlug: null });
+    void refreshUnifiedAvailability();
   };
 
-  const handleSignIn = async () => {
+  const handleSignIn = async (openAdminAfter = false) => {
     setAuthError(null);
     setSigningIn(true);
     try {
@@ -140,12 +193,25 @@ function VaultApp() {
           setAuthError(
             'Accès réservé : seuls les comptes éditeurs autorisés peuvent gérer Voûte.',
           );
+          if (openAdminAfter) navigateToAdmin();
           return;
         }
         const loadedProfile = await loadOrCreateVaultProfile(auth.currentUser);
         setProfile(loadedProfile);
+        if (openAdminAfter) navigateToAdmin();
       } else {
-        await signInWithGoogle();
+        const signedInUser = await signInWithGoogle();
+        if (!isAllowedEditorUser(signedInUser)) {
+          await signOutVault().catch(() => {});
+          setAuthError(
+            'Accès réservé : seuls les comptes éditeurs autorisés peuvent gérer Voûte.',
+          );
+          if (openAdminAfter) navigateToAdmin();
+          return;
+        }
+        if (openAdminAfter) {
+          navigateToAdmin();
+        }
       }
     } catch (err) {
       const code =
@@ -163,7 +229,7 @@ function VaultApp() {
         );
       } else if (code === 'auth/popup-blocked' || message.includes('popup-blocked')) {
         setAuthError(
-          'La fenêtre Google a été bloquée. Ouvrez ce lien directement dans Safari (hors aperçu d’application) et autorisez les pop-ups.',
+          'La fenêtre Google a été bloquée. Touchez « Connexion éditeur autorisé » ci-dessous pour vous connecter.',
         );
       } else if (code === 'auth/network-request-failed') {
         setAuthError('Erreur réseau pendant la connexion Google. Réessayez.');
@@ -174,9 +240,16 @@ function VaultApp() {
             : 'La connexion Google n’a pas pu aboutir. Réessayez.',
         );
       }
+      if (openAdminAfter) {
+        navigateToAdmin();
+      }
     } finally {
       setSigningIn(false);
     }
+  };
+
+  const handleHiddenAdminSignIn = () => {
+    void handleSignIn(true);
   };
 
   const handleSignOut = async () => {
@@ -184,8 +257,30 @@ function VaultApp() {
     setProfile(null);
   };
 
-  if (shareSlug) {
-    return <ShareUnlockPortal slug={shareSlug} onExit={exitShareView} />;
+  const isAuthorizedEditor = Boolean(user && profile);
+
+  if (route.mode === 'share' && route.shareSlug) {
+    return (
+      <ShareUnlockPortal
+        slug={route.shareSlug}
+        onExit={isAuthorizedEditor ? navigateToAdmin : exitToHome}
+        isAuthorizedEditor={isAuthorizedEditor}
+        onOpenAdmin={navigateToAdmin}
+        onRequestAdminSignIn={handleHiddenAdminSignIn}
+      />
+    );
+  }
+
+  if (route.mode === 'unified' || route.mode === 'home') {
+    return (
+      <ShareUnlockPortal
+        slug="mythospanel"
+        onExit={isAuthorizedEditor ? navigateToAdmin : exitToHome}
+        isAuthorizedEditor={isAuthorizedEditor}
+        onOpenAdmin={navigateToAdmin}
+        onRequestAdminSignIn={handleHiddenAdminSignIn}
+      />
+    );
   }
 
   if (!authReady) {
@@ -210,8 +305,9 @@ function VaultApp() {
 
   return (
     <AuthLanding
-      onSignIn={handleSignIn}
+      onSignIn={() => handleSignIn(true)}
       onOpenShareSlug={navigateToShare}
+      onBackToCatalog={unifiedAvailable ? exitToHome : undefined}
       signingIn={signingIn}
       authError={authError}
     />

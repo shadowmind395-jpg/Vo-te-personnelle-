@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   CheckCircle2,
   Film,
   Heart,
@@ -66,6 +67,7 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
   );
   const [pickedVersion, setPickedVersion] = useState('');
   const activeVersion = versions.includes(pickedVersion) ? pickedVersion : versions[0];
+  const [selectedSectionKey, setSelectedSectionKey] = useState<string | null>(null);
   const [editingMeta, setEditingMeta] = useState(false);
   const [coverDraft, setCoverDraft] = useState(initialCoverFileId || '');
   const [synopsisDraft, setSynopsisDraft] = useState(synopsis || '');
@@ -75,6 +77,98 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
   const [deletingSeries, setDeletingSeries] = useState(false);
   const [deletingItemId, setDeletingItemId] = useState<string | null>(null);
   const [confirmDeleteItemId, setConfirmDeleteItemId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedSectionKey(null);
+  }, [series.key, activeVersion]);
+
+  const seasonSections = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        label: string;
+        sortOrder: number;
+        versions: Set<string>;
+        entries: Array<{ ep: T; parsed: ReturnType<typeof parseSeriesInfo> }>;
+      }
+    >();
+
+    for (const ep of series.items) {
+      const slot = parseSlot(ep.originalName);
+      const parsed = parseSeriesInfo(ep.originalName, ep.folder);
+      const versionLabel = slot.version || 'VOSTFR';
+      let key: string;
+      let label: string;
+      let sortOrder: number;
+
+      if (
+        slot.section === 'Films' ||
+        (parsed.episodeNumber !== null &&
+          parsed.episodeNumber >= 9000 &&
+          /\b(?:films?|movies?)\b/i.test(slot.rest))
+      ) {
+        key = 'film';
+        label = 'Film';
+        sortOrder = 900;
+      } else if (
+        slot.section === 'OAV' ||
+        (parsed.episodeNumber !== null &&
+          parsed.episodeNumber >= 9000 &&
+          /\b(?:oav|ova)\b/i.test(slot.rest))
+      ) {
+        key = 'oav';
+        label = 'OAV';
+        sortOrder = 800;
+      } else if (
+        slot.section === 'Spéciaux' ||
+        (parsed.episodeNumber !== null &&
+          parsed.episodeNumber >= 9000 &&
+          /\b(?:sp[eé]cia|hors[\s\-]?s[eé]rie)/i.test(slot.rest))
+      ) {
+        key = 'special';
+        label = 'Spéciaux';
+        sortOrder = 850;
+      } else if (parsed.seasonNumber !== null) {
+        key = `s-${parsed.seasonNumber}`;
+        label = `Saison ${parsed.seasonNumber}`;
+        sortOrder = parsed.seasonNumber;
+      } else {
+        key = 's-1';
+        label = series.category === 'video' ? 'Saison 1' : 'Chapitres';
+        sortOrder = 1;
+      }
+
+      const bucket = map.get(key);
+      if (bucket) {
+        bucket.versions.add(versionLabel);
+        bucket.entries.push({ ep, parsed });
+      } else {
+        map.set(key, {
+          key,
+          label,
+          sortOrder,
+          versions: new Set([versionLabel]),
+          entries: [{ ep, parsed }],
+        });
+      }
+    }
+
+    const list = Array.from(map.values()).sort((a, b) => a.sortOrder - b.sortOrder);
+    for (const sec of list) {
+      if (sec.key === 'film' && sec.entries.length > 1) {
+        sec.label = 'Films';
+      }
+    }
+    return list;
+  }, [series.items, series.category]);
+
+  const supportsSeasonGrid =
+    series.items.length > 1 && (seasonSections.length > 1 || series.category === 'video');
+  const activeSection =
+    supportsSeasonGrid && selectedSectionKey
+      ? seasonSections.find((s) => s.key === selectedSectionKey) || null
+      : null;
 
   const hasDriveLinks = series.items.some((it) => it.sourceType === 'gdrive');
 
@@ -470,24 +564,107 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
           </div>
         )}
 
-        {/* Episode List */}
+        {/* Season Card Selector or Episode List */}
+        {supportsSeasonGrid && !activeSection ? (
+          <div
+            className={`flex-1 overflow-y-auto p-4 sm:p-5 border-t-2 border-[#3b82f6]/80 ${
+              mythosDark ? 'bg-[#080b12]' : 'bg-slate-950'
+            }`}
+          >
+            <div className="grid grid-cols-2 gap-3 sm:gap-3.5">
+              {seasonSections.map((sec) => {
+                const secCompleted = sec.entries.filter(({ ep }) =>
+                  isItemCompleted(progressMap[ep.id]),
+                ).length;
+                const unitLabel = series.category === 'video' ? 'ép.' : 'ch.';
+                const hasCover = Boolean(coverUrl && !series.isLockedAdult);
+                return (
+                  <button
+                    key={sec.key}
+                    type="button"
+                    onClick={() => setSelectedSectionKey(sec.key)}
+                    className="group relative aspect-[16/9] w-full rounded-xl overflow-hidden border-2 border-[#3b82f6]/85 hover:border-[#60a5fa] active:scale-[0.98] transition-all flex flex-col items-center justify-center p-2.5 text-center shadow-lg bg-[#0c111d]"
+                  >
+                    {hasCover ? (
+                      <img
+                        src={coverUrl}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                        className="absolute inset-0 w-full h-full object-cover opacity-55 group-hover:opacity-70 group-hover:scale-105 transition-all duration-300"
+                      />
+                    ) : (
+                      <div className="absolute inset-0 bg-gradient-to-br from-[#1b2740] via-[#101726] to-[#080b12]" />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-b from-black/40 via-black/45 to-black/65" />
+                    <span className="relative z-10 text-sm sm:text-base font-extrabold tracking-tight text-white drop-shadow-[0_2px_8px_rgba(0,0,0,0.95)] leading-snug">
+                      {sec.label}
+                    </span>
+                    <div className="relative z-10 mt-1 flex items-center justify-center gap-1.5 text-[11px] font-medium text-slate-200/90 drop-shadow tabular-nums">
+                      <span className="px-1.5 py-0.2 rounded bg-blue-600/80 text-white text-[10px] font-bold">
+                        {Array.from(sec.versions).join(' · ')}
+                      </span>
+                      <span>·</span>
+                      <span>
+                        {secCompleted > 0
+                          ? `${secCompleted}/${sec.entries.length} ${unitLabel}`
+                          : `${sec.entries.length} ${unitLabel}`}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
         <div
           className={`flex-1 overflow-y-auto divide-y ${
             mythosDark ? 'divide-[#232938]' : 'divide-slate-100'
           }`}
         >
+          {supportsSeasonGrid && activeSection && (
+            <div
+              className={`sticky top-0 z-20 px-5 py-2.5 border-b flex items-center justify-between gap-3 backdrop-blur-xs ${
+                mythosDark
+                  ? 'bg-[#0B0D12]/95 border-[#232938] text-[#F3F4F6]'
+                  : 'bg-slate-50/95 border-slate-200 text-slate-800'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => setSelectedSectionKey(null)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-lg transition-colors ${
+                  mythosDark
+                    ? 'bg-[#1B202C] hover:bg-[#252C3D] text-[#F3F4F6]'
+                    : 'bg-white border border-slate-200 hover:bg-slate-100 text-slate-700'
+                }`}
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Toutes les saisons</span>
+              </button>
+              <span className="text-xs font-bold tabular-nums">
+                {activeSection.label} · {activeSection.entries.length}{' '}
+                {series.category === 'video' ? 'ép.' : 'ch.'}
+              </span>
+            </div>
+          )}
           {(() => {
-            const parsedList = series.items
-              .filter((ep) => (parseSlot(ep.originalName).version || 'Autre') === activeVersion)
-              .map((ep) => ({
-                ep,
-                parsed: parseSeriesInfo(ep.originalName, ep.folder),
-                section: parseSlot(ep.originalName).section,
-              }));
+            const parsedList = activeSection
+              ? activeSection.entries.map(({ ep, parsed }) => ({
+                  ep,
+                  parsed,
+                  section: null as string | null,
+                }))
+              : series.items
+                  .filter((ep) => (parseSlot(ep.originalName).version || 'Autre') === activeVersion)
+                  .map((ep) => ({
+                    ep,
+                    parsed: parseSeriesInfo(ep.originalName, ep.folder),
+                    section: parseSlot(ep.originalName).section,
+                  }));
             const seasonSet = new Set(
               parsedList.map(({ parsed }) => parsed.seasonNumber).filter((s): s is number => s !== null),
             );
-            const hasHeaders = seasonSet.size > 1 || parsedList.some((x) => x.section);
+            const hasHeaders = !activeSection && (seasonSet.size > 1 || parsedList.some((x) => x.section));
             let lastHeader = '';
 
             return parsedList.map(({ ep, parsed, section }, idx) => {
@@ -695,6 +872,7 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
             });
           })()}
         </div>
+        )}
       </div>
     </div>
   );

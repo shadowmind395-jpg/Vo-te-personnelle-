@@ -138,8 +138,8 @@ interface VaultStore {
   publicRelayUrl?: string;
 }
 
-const DEFAULT_VIDEO_PROXY_CAP_GB = 60;
-const MAX_VIDEO_PROXY_CAP_GB = 90;
+const DEFAULT_VIDEO_PROXY_CAP_GB = 90;
+const MAX_VIDEO_PROXY_CAP_GB = 100;
 const VIDEO_PROXY_FLUSH_BYTES = 100 * 1024 * 1024; // Flush to Tigris every 100 MiB or 5 minutes
 
 const DEFAULT_BRAND_NAME = 'MythosPanel';
@@ -814,7 +814,68 @@ function ensureOwnerDirectoryEntry(req: AuthenticatedRequest): void {
   }
 }
 
+const UNIFIED_PUBLIC_SLUG = 'mythospanel';
+
+function isUnifiedShareSlug(slug: string): boolean {
+  return slug === UNIFIED_PUBLIC_SLUG;
+}
+
+function getOpenAccessOwnerUids(): string[] {
+  const ownerUids = new Set<string>();
+  for (const f of store.files) {
+    if (f.ownerUid) ownerUids.add(f.ownerUid);
+  }
+  for (const s of store.shares) {
+    if (s.ownerUid) ownerUids.add(s.ownerUid);
+  }
+  for (const uid of Object.keys(store.ownerSettings || {})) {
+    if (uid) ownerUids.add(uid);
+  }
+  return Array.from(ownerUids)
+    .filter((uid) => {
+      if (!isPublicOpenAccessEnabled(uid)) return false;
+      const email = store.ownerSettings?.[uid]?.ownerEmail?.toLowerCase();
+      if (email && !ALLOWED_OWNER_EMAILS.has(email)) return false;
+      return true;
+    })
+    .sort();
+}
+
+function computeUnifiedSecretVersion(openUids: string[]): number {
+  const sig = openUids
+    .map((uid) => `${uid}:${store.ownerSettings?.[uid]?.publicOpenAccessVersion ?? 1}`)
+    .join('|');
+  let hash = 2166136261;
+  for (let i = 0; i < sig.length; i++) {
+    hash ^= sig.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) || 1;
+}
+
 function resolveShareBySlug(slug: string): StoredShareRecord | null {
+  if (isUnifiedShareSlug(slug)) {
+    const openUids = getOpenAccessOwnerUids();
+    const brandName = getSiteBrandName();
+    return {
+      id: `unified-${UNIFIED_PUBLIC_SLUG}`,
+      slug: UNIFIED_PUBLIC_SLUG,
+      ownerUid: openUids[0] || 'unified',
+      ownerName: brandName,
+      title: brandName,
+      fileIds: [],
+      lockType: 'none',
+      secretSalt: '',
+      secretHash: '',
+      secretVersion: computeUnifiedSecretVersion(openUids),
+      isActive: true,
+      expiresAt: null,
+      accessCount: 0,
+      lastAccessAt: null,
+      createdAt: '',
+    };
+  }
+
   const directMatch = store.shares.find((s) => s.slug === slug);
   if (directMatch) return directMatch;
   if (!slug.startsWith('direct-')) return null;
@@ -865,20 +926,37 @@ function getOwnerAdultVersion(ownerUid: string): number {
 function verifyAdultSessionToken(
   token: string,
   share: StoredShareRecord,
+  targetOwnerUid?: string,
 ): boolean {
   if (!token) return false;
+  const payload = verifyToken(token);
+  if (!payload) return false;
+  if (
+    payload.kind !== 'adult_session' ||
+    payload.slug !== share.slug ||
+    payload.shareId !== share.id ||
+    payload.secretVersion !== share.secretVersion
+  ) {
+    return false;
+  }
+
+  if (isUnifiedShareSlug(share.slug)) {
+    const ownerUid = targetOwnerUid || share.ownerUid;
+    const s = store.ownerSettings?.[ownerUid];
+    if (!s?.adultSecretSalt || !s?.adultSecretHash) return false;
+    const currentAdultVersion = s.adultSecretVersion ?? 0;
+    return Boolean(
+      payload.adultUnlocked &&
+        Array.isArray(payload.unlockedOwnerUids) &&
+        payload.unlockedOwnerUids.includes(ownerUid) &&
+        payload.adultSecretVersions?.[ownerUid] === currentAdultVersion,
+    );
+  }
+
   const s = store.ownerSettings?.[share.ownerUid];
   if (!s?.adultSecretSalt || !s?.adultSecretHash) return false;
   const currentAdultVersion = s.adultSecretVersion ?? 0;
-  const payload = verifyToken(token);
-  if (!payload) return false;
-  return (
-    payload.kind === 'adult_session' &&
-    payload.slug === share.slug &&
-    payload.shareId === share.id &&
-    payload.secretVersion === share.secretVersion &&
-    payload.adultSecretVersion === currentAdultVersion
-  );
+  return payload.adultSecretVersion === currentAdultVersion;
 }
 
 let store: VaultStore = loadStore();
@@ -1481,14 +1559,9 @@ function getPreviewKind(originalName: string, mimeType: string): PreviewKind {
   return 'none';
 }
 
-function isDrivePlayableNativeVideo(file: StoredFileRecord): boolean {
+function isDriveUnplayableEmbedVideo(file: StoredFileRecord): boolean {
   if (file.sourceType !== 'gdrive') return false;
-  if (/\.(mkv|avi)$/i.test(file.originalName)) return false;
-  const isVideoFile =
-    file.category === 'video' ||
-    /^video\//i.test(file.mimeType) ||
-    /\.(mp4|m4v|webm|mov|ogv)$/i.test(file.originalName);
-  return isVideoFile;
+  return /\.(mkv|avi|flv|wmv|ts|m2ts)$/i.test(file.originalName);
 }
 
 function getFilePreviewKind(file: StoredFileRecord): PreviewKind {
@@ -1502,20 +1575,24 @@ function getFilePreviewKind(file: StoredFileRecord): PreviewKind {
           extractGoogleDriveFileId(file.externalEmbedUrl || '') ||
           extractGoogleDriveFileId(file.externalDownloadUrl || ''),
       );
-      if (
-        isDriveFile &&
-        (/\.(cbz|zip)$/i.test(file.originalName) ||
-          file.mimeType === 'application/vnd.comicbook+zip')
-      ) {
-        return 'cbz';
+      if (isDriveFile && getVideoProxyStatus(file.ownerUid).active) {
+        if (
+          /\.(cbz|zip)$/i.test(file.originalName) ||
+          file.mimeType === 'application/vnd.comicbook+zip'
+        ) {
+          return 'cbz';
+        }
+        if (
+          /\.pdf$/i.test(file.originalName) ||
+          file.mimeType === 'application/pdf'
+        ) {
+          return 'pdf';
+        }
+        if (isDriveUnplayableEmbedVideo(file)) {
+          return 'video';
+        }
       }
-      if (
-        isDriveFile &&
-        isDrivePlayableNativeVideo(file) &&
-        getVideoProxyStatus(file.ownerUid).active
-      ) {
-        return 'video';
-      }
+      return 'embed';
     }
     if (file.previewKindOverride) return file.previewKindOverride;
     const guessed = getPreviewKind(file.originalName, file.mimeType);
@@ -1761,16 +1838,11 @@ async function proxyGoogleDriveFileStream(
     return;
   }
 
-  const isVideoStream =
-    !forceDownload &&
-    (file.category === 'video' ||
-      /^video\//i.test(file.mimeType) ||
-      /\.(mp4|m4v|webm|mov|ogv)$/i.test(file.originalName));
   const proxyStatus = getVideoProxyStatus(file.ownerUid);
 
-  if (isVideoStream && !proxyStatus.active) {
+  if (!forceDownload && !proxyStatus.active) {
     res.status(429).json({
-      error: 'Plafond mensuel du lecteur natif atteint, bascule sur le lecteur direct.',
+      error: 'Plafond mensuel Render atteint, bascule sur le lecteur Google Drive.',
       quotaExceeded: true,
     });
     return;
@@ -1837,7 +1909,7 @@ async function proxyGoogleDriveFileStream(
     return;
   }
   const nodeStream = Readable.fromWeb(upstream.body as never);
-  if (isVideoStream || /^video\//i.test(contentType)) {
+  if (!forceDownload) {
     nodeStream.on('data', (chunk: Buffer | Uint8Array | string) => {
       const byteLen = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength;
       recordVideoProxyBytes(byteLen, proxyStatus.capBytes);
@@ -2359,6 +2431,8 @@ interface SignedTokenPayload {
   secretVersion?: number;
   adultUnlocked?: boolean;
   adultSecretVersion?: number;
+  unlockedOwnerUids?: string[];
+  adultSecretVersions?: Record<string, number>;
   fileId?: string;
   uid?: string;
   exp: number;
@@ -4865,12 +4939,22 @@ async function startServer() {
     }
 
     const isExpired = Boolean(share.expiresAt && Date.now() > Date.parse(share.expiresAt));
-    const adultMeta = getOwnerAdultMeta(share.ownerUid);
-    const activeFilesCount = store.files.filter(
-      (f) =>
-        f.ownerUid === share.ownerUid &&
-        (adultMeta.adultVisibility !== 'hidden' || !f.isAdult),
-    ).length;
+    let activeFilesCount = 0;
+    if (isUnifiedShareSlug(slug)) {
+      const openUids = new Set(getOpenAccessOwnerUids());
+      activeFilesCount = store.files.filter((f) => {
+        if (!openUids.has(f.ownerUid)) return false;
+        const adultMeta = getOwnerAdultMeta(f.ownerUid);
+        return adultMeta.adultVisibility !== 'hidden' || !f.isAdult;
+      }).length;
+    } else {
+      const adultMeta = getOwnerAdultMeta(share.ownerUid);
+      activeFilesCount = store.files.filter(
+        (f) =>
+          f.ownerUid === share.ownerUid &&
+          (adultMeta.adultVisibility !== 'hidden' || !f.isAdult),
+      ).length;
+    }
 
     res.json({
       exists: true,
@@ -4946,7 +5030,7 @@ async function startServer() {
     }
 
     failedVerifyAttempts.delete(clientKey);
-    if (!share.id.startsWith('direct-')) {
+    if (!share.id.startsWith('direct-') && !share.id.startsWith('unified-')) {
       share.accessCount += 1;
       share.lastAccessAt = new Date(now).toISOString();
       // Batch counter persistence (at most once per minute) so unlocks stay instant and never spam Backblaze B2 writes.
@@ -5005,17 +5089,83 @@ async function startServer() {
       return;
     }
 
+    const secret = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
+    if (!secret) {
+      res.status(400).json({ error: 'Veuillez saisir le code 18+ requis.' });
+      return;
+    }
+
+    if (isUnifiedShareSlug(slug)) {
+      const openUids = getOpenAccessOwnerUids();
+      const configuredUids = openUids.filter((uid) => {
+        const s = store.ownerSettings?.[uid];
+        return Boolean(s?.adultSecretSalt && s?.adultSecretHash);
+      });
+      if (configuredUids.length === 0) {
+        res.status(403).json({
+          error: 'Le code de l’espace 18+ n’a pas encore été configuré par le propriétaire.',
+        });
+        return;
+      }
+
+      const matchedUids = configuredUids.filter((uid) => {
+        const s = store.ownerSettings?.[uid];
+        return Boolean(
+          s?.adultSecretSalt &&
+            s?.adultSecretHash &&
+            verifySecret(secret, s.adultSecretSalt, s.adultSecretHash),
+        );
+      });
+
+      if (matchedUids.length === 0) {
+        const current = failedVerifyAttempts.get(clientKey);
+        if (!current || now >= current.resetAt) {
+          failedVerifyAttempts.set(clientKey, { count: 1, resetAt: now + VERIFY_WINDOW_MS });
+        } else {
+          current.count += 1;
+        }
+        const remaining = Math.max(
+          0,
+          MAX_VERIFY_ATTEMPTS - (failedVerifyAttempts.get(clientKey)?.count ?? 1),
+        );
+        res.status(401).json({
+          error:
+            remaining > 0
+              ? `Code 18+ incorrect (${remaining} tentative${remaining > 1 ? 's' : ''} restante${remaining > 1 ? 's' : ''}).`
+              : 'Code 18+ incorrect. Accès temporairement bloqué pendant 5 minutes.',
+        });
+        return;
+      }
+
+      failedVerifyAttempts.delete(clientKey);
+      const exp = now + 2 * 60 * 60 * 1000;
+      const adultSecretVersions: Record<string, number> = {};
+      for (const uid of matchedUids) {
+        adultSecretVersions[uid] = getOwnerAdultVersion(uid);
+      }
+      const adultToken = signToken({
+        kind: 'adult_session',
+        slug: share.slug,
+        shareId: share.id,
+        secretVersion: share.secretVersion,
+        adultUnlocked: true,
+        unlockedOwnerUids: matchedUids,
+        adultSecretVersions,
+        exp,
+      });
+
+      res.json({
+        adultToken,
+        expiresAt: new Date(exp).toISOString(),
+      });
+      return;
+    }
+
     const ownerSettings = store.ownerSettings?.[share.ownerUid];
     if (!ownerSettings?.adultSecretSalt || !ownerSettings?.adultSecretHash) {
       res.status(403).json({
         error: 'Le code de l’espace 18+ n’a pas encore été configuré par le propriétaire.',
       });
-      return;
-    }
-
-    const secret = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
-    if (!secret) {
-      res.status(400).json({ error: 'Veuillez saisir le code 18+ requis.' });
       return;
     }
 
@@ -5086,12 +5236,12 @@ async function startServer() {
     const adultHeader = typeof req.headers['x-adult-token'] === 'string'
       ? req.headers['x-adult-token'].trim()
       : '';
-    const adultMeta = getOwnerAdultMeta(share.ownerUid);
-    const adultUnlocked = verifyAdultSessionToken(adultHeader, share);
-    const currentAdultVersion = getOwnerAdultVersion(share.ownerUid);
+    const unified = isUnifiedShareSlug(slug);
+    const openUids = unified ? getOpenAccessOwnerUids() : [share.ownerUid];
+    const openUidsSet = new Set(openUids);
 
     const ownerFiles = store.files
-      .filter((f) => f.ownerUid === share.ownerUid)
+      .filter((f) => openUidsSet.has(f.ownerUid))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
     const adultCount = ownerFiles.filter((f) => Boolean(f.isAdult)).length;
@@ -5101,12 +5251,13 @@ async function startServer() {
     const sharedFiles = ownerFiles
       .filter((f) => {
         if (!f.isAdult) return true;
-        if (adultUnlocked) return true;
-        return adultMeta.adultVisibility !== 'hidden';
+        if (verifyAdultSessionToken(adultHeader, share, f.ownerUid)) return true;
+        return getOwnerAdultMeta(f.ownerUid).adultVisibility !== 'hidden';
       })
       .map((f) => {
         const isAdultFile = Boolean(f.isAdult);
-        const isLockedAdult = isAdultFile && !adultUnlocked;
+        const ownerAdultUnlocked = verifyAdultSessionToken(adultHeader, share, f.ownerUid);
+        const isLockedAdult = isAdultFile && !ownerAdultUnlocked;
         if (isLockedAdult) {
           return {
             id: f.id,
@@ -5153,7 +5304,7 @@ async function startServer() {
             shareId: share.id,
             secretVersion: share.secretVersion,
             adultUnlocked: isAdultFile ? true : undefined,
-            adultSecretVersion: isAdultFile ? currentAdultVersion : undefined,
+            adultSecretVersion: isAdultFile ? getOwnerAdultVersion(f.ownerUid) : undefined,
             fileId: f.id,
             exp: now + 60 * 60 * 1000,
           }),
@@ -5161,30 +5312,50 @@ async function startServer() {
       });
 
     // Redact coverFileId if it points to a locked 18+ file so nothing leaks
-    const rawMeta = getOwnerSeriesMeta(share.ownerUid);
     const lockedIds = new Set(sharedFiles.filter((f) => f.isLockedAdult).map((f) => f.id));
     const safeSeriesMeta: Record<string, SeriesMetaEntry> = {};
-    for (const [key, entry] of Object.entries(rawMeta)) {
-      const cover = entry.coverFileId && !lockedIds.has(entry.coverFileId)
-        ? entry.coverFileId
-        : undefined;
-      if (cover || entry.synopsis) {
-        safeSeriesMeta[key] = {
-          ...(cover ? { coverFileId: cover } : {}),
-          ...(entry.synopsis ? { synopsis: entry.synopsis } : {}),
-        };
+    for (const uid of openUids) {
+      const rawMeta = getOwnerSeriesMeta(uid);
+      for (const [key, entry] of Object.entries(rawMeta)) {
+        const cover = entry.coverFileId && !lockedIds.has(entry.coverFileId)
+          ? entry.coverFileId
+          : undefined;
+        if (cover || entry.synopsis) {
+          safeSeriesMeta[key] = {
+            ...(cover ? { coverFileId: cover } : {}),
+            ...(entry.synopsis ? { synopsis: entry.synopsis } : {}),
+          };
+        }
       }
     }
+
+    const adultMetas = openUids.map((uid) => getOwnerAdultMeta(uid));
+    const hasAdultPassword = adultMetas.some((m) => m.hasAdultPassword);
+    const adultLockType: LockType = adultMetas.some(
+      (m) => m.hasAdultPassword && m.adultLockType === 'password',
+    )
+      ? 'password'
+      : 'pin';
+    const adultVisibility: AdultVisibility = adultMetas.some(
+      (m) => m.adultVisibility === 'visible_locked',
+    )
+      ? 'visible_locked'
+      : 'hidden';
+    const adultUnlocked = openUids.some((uid) =>
+      verifyAdultSessionToken(adultHeader, share, uid),
+    );
 
     res.json({
       brandName: getSiteBrandName(),
       title: share.title,
       ownerName: share.ownerName,
-      allowDownloads: isDownloadsAllowed(share.ownerUid),
-      antiCapture: isAntiCaptureEnabled(share.ownerUid),
-      adultVisibility: adultMeta.adultVisibility,
-      adultLockType: adultMeta.adultLockType,
-      hasAdultPassword: adultMeta.hasAdultPassword,
+      allowDownloads: unified
+        ? openUids.some((uid) => isDownloadsAllowed(uid))
+        : isDownloadsAllowed(share.ownerUid),
+      antiCapture: openUids.some((uid) => isAntiCaptureEnabled(uid)),
+      adultVisibility,
+      adultLockType,
+      hasAdultPassword,
       hasAdultContent,
       adultCount,
       adultUnlocked,
@@ -5220,8 +5391,11 @@ async function startServer() {
       return;
     }
 
+    const allowedOwners = new Set(
+      isUnifiedShareSlug(slug) ? getOpenAccessOwnerUids() : [share.ownerUid],
+    );
     const fileId = typeof req.body?.fileId === 'string' ? req.body.fileId.trim() : '';
-    const file = store.files.find((f) => f.id === fileId && f.ownerUid === share.ownerUid);
+    const file = store.files.find((f) => f.id === fileId && allowedOwners.has(f.ownerUid));
     if (!file) {
       res.status(404).json({ error: 'Fichier introuvable.' });
       return;
@@ -5239,7 +5413,7 @@ async function startServer() {
     if (!store.reports) store.reports = [];
     const report: BrokenFileReport = {
       id: crypto.randomUUID(),
-      ownerUid: share.ownerUid,
+      ownerUid: file.ownerUid,
       shareSlug: share.slug,
       shareTitle: share.title,
       fileId: file.id,
@@ -5312,14 +5486,17 @@ async function startServer() {
       return;
     }
 
-    const file = store.files.find((f) => f.id === fileId && f.ownerUid === share.ownerUid);
+    const allowedOwners = new Set(
+      isUnifiedShareSlug(slug) ? getOpenAccessOwnerUids() : [share.ownerUid],
+    );
+    const file = store.files.find((f) => f.id === fileId && allowedOwners.has(f.ownerUid));
     if (!file) {
       res.status(404).json({ error: 'Fichier introuvable.' });
       return;
     }
 
     if (file.isAdult) {
-      const ownerSettings = store.ownerSettings?.[share.ownerUid];
+      const ownerSettings = store.ownerSettings?.[file.ownerUid];
       const currentAdultVersion = ownerSettings?.adultSecretVersion ?? 0;
       const hasAdultSecret = Boolean(ownerSettings?.adultSecretSalt && ownerSettings?.adultSecretHash);
       const tokenAuthorized = Boolean(
@@ -5327,7 +5504,7 @@ async function startServer() {
           mediaTokenPayload?.adultUnlocked === true &&
           mediaTokenPayload?.adultSecretVersion === currentAdultVersion,
       );
-      const headerAuthorized = verifyAdultSessionToken(adultHeader || at, share);
+      const headerAuthorized = verifyAdultSessionToken(adultHeader || at, share, file.ownerUid);
       if (!tokenAuthorized && !headerAuthorized) {
         res.status(403).json({
           error: 'Contenu réservé 18+. Veuillez saisir le second code d’accès.',
@@ -5338,7 +5515,7 @@ async function startServer() {
 
     const forceDownload = req.query.download === '1';
     const wantRaw = req.query.raw === '1';
-    if (forceDownload && !isDownloadsAllowed(share.ownerUid)) {
+    if (forceDownload && !isDownloadsAllowed(file.ownerUid)) {
       res.status(403).json({
         error: 'Le téléchargement des fichiers est désactivé par le propriétaire.',
       });

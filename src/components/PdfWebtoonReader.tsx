@@ -23,6 +23,7 @@ interface PdfWebtoonReaderProps {
   nextChapterTitle?: string;
   onNextChapter?: () => void;
   onProgressUpdated?: (fileId: string) => void;
+  onQuotaExceeded?: () => void;
 }
 
 interface PdfPageCanvasProps {
@@ -165,6 +166,7 @@ export const PdfWebtoonReader: React.FC<PdfWebtoonReaderProps> = ({
   nextChapterTitle,
   onNextChapter,
   onProgressUpdated,
+  onQuotaExceeded,
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -228,8 +230,16 @@ export const PdfWebtoonReader: React.FC<PdfWebtoonReaderProps> = ({
           setPdfDoc(doc);
           setNumPages(doc.numPages);
         })
-        .catch(() => {
+        .catch((err: unknown) => {
           if (!active) return;
+          const status =
+            typeof err === 'object' && err !== null && 'status' in err
+              ? Number((err as { status?: unknown }).status)
+              : 0;
+          if (status === 429 && onQuotaExceeded) {
+            onQuotaExceeded();
+            return;
+          }
           if (allowFallback) {
             const fallbackUrl = appendProxyParam(targetUrl);
             if (fallbackUrl) {

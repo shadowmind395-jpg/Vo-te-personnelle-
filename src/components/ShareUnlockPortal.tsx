@@ -70,6 +70,9 @@ import type {
 interface ShareUnlockPortalProps {
   slug: string;
   onExit: () => void;
+  isAuthorizedEditor?: boolean;
+  onOpenAdmin?: () => void;
+  onRequestAdminSignIn?: () => void;
 }
 
 type PortalSectionFilter = 'all' | 'standard' | 'adult' | FileCategory;
@@ -153,11 +156,35 @@ function isWebtoonItemCheck(f: SharedFileItem): boolean {
 export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
   slug,
   onExit,
+  isAuthorizedEditor = false,
+  onOpenAdmin,
+  onRequestAdminSignIn,
 }) => {
   const [portalTheme, setPortalTheme] = useState<'dark' | 'light'>(() =>
     getStoredPortalTheme(),
   );
   const [brandName, setBrandName] = useState('MythosPanel');
+  const logoTapCountRef = useRef(0);
+  const logoLastTapAtRef = useRef(0);
+
+  const handleLogoTripleClick = () => {
+    const now = Date.now();
+    if (now - logoLastTapAtRef.current > 850) {
+      logoTapCountRef.current = 1;
+    } else {
+      logoTapCountRef.current += 1;
+    }
+    logoLastTapAtRef.current = now;
+    if (logoTapCountRef.current >= 3) {
+      logoTapCountRef.current = 0;
+      logoLastTapAtRef.current = 0;
+      if (isAuthorizedEditor && onOpenAdmin) {
+        onOpenAdmin();
+      } else if (onRequestAdminSignIn) {
+        onRequestAdminSignIn();
+      }
+    }
+  };
   const [info, setInfo] = useState<PublicShareInfo | null>(null);
   const [loadingInfo, setLoadingInfo] = useState(true);
   const [infoError, setInfoError] = useState<string | null>(null);
@@ -704,8 +731,23 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
       <div className={portalRootClass}>
         <header className="mythos-portal-header border-b h-14 flex items-center">
           <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-4">
-            {renderBrandWordmark(brandName)}
+            <span
+              onClick={handleLogoTripleClick}
+              className="cursor-default select-none inline-flex items-center"
+            >
+              {renderBrandWordmark(brandName)}
+            </span>
             <div className="flex items-center gap-2">
+              {isAuthorizedEditor && onOpenAdmin && (
+                <button
+                  type="button"
+                  onClick={onOpenAdmin}
+                  className="inline-flex items-center gap-1.5 px-2.5 min-h-[40px] rounded-lg border border-[var(--mp-border)] bg-[var(--mp-surface)] text-xs font-semibold text-[var(--mp-text)] hover:bg-[var(--mp-surface-hover)] transition-colors whitespace-nowrap"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Mes fichiers</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={togglePortalTheme}
@@ -875,10 +917,26 @@ export const ShareUnlockPortal: React.FC<ShareUnlockPortalProps> = ({
       <header className="mythos-portal-header border-b sticky top-0 z-30 h-14 flex items-center">
         <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
-            {renderBrandWordmark(brandName)}
+            <span
+              onClick={handleLogoTripleClick}
+              className="cursor-default select-none inline-flex items-center"
+            >
+              {renderBrandWordmark(brandName)}
+            </span>
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {isAuthorizedEditor && onOpenAdmin && (
+              <button
+                type="button"
+                onClick={onOpenAdmin}
+                title="Retourner à la gestion de mes fichiers"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 min-h-[38px] rounded-lg border border-[var(--mp-border)] bg-[var(--mp-surface)] hover:bg-[var(--mp-surface-hover)] text-xs font-semibold text-[var(--mp-text)] transition-colors whitespace-nowrap shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Mes fichiers</span>
+              </button>
+            )}
             <PWAInstallButton />
             <button
               type="button"

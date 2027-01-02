@@ -183,6 +183,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
   }>({ open: false, editingShare: null });
 
   const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
+  const [copiedUnifiedLink, setCopiedUnifiedLink] = useState(false);
 
   // Account settings form
   const [vaultNameInput, setVaultNameInput] = useState(profile.vaultName);
@@ -914,14 +915,46 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     }
   };
 
-  const handleCopyShareLink = async (slug: string) => {
+  const copyTextToClipboard = async (text: string): Promise<boolean> => {
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(getShareUrl(slug));
-      setCopiedSlug(slug);
-      setTimeout(() => setCopiedSlug(null), 2000);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
     } catch {
-      // Ignore clipboard permission failure
+      // Fallback below
     }
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const el = document.createElement('textarea');
+        el.value = text;
+        el.setAttribute('readonly', '');
+        el.style.position = 'fixed';
+        el.style.left = '-9999px';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.focus();
+        el.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(el);
+      } catch {
+        // Fallback failed
+      }
+    }
+    return copied;
+  };
+
+  const handleCopyShareLink = async (slug: string) => {
+    await copyTextToClipboard(getShareUrl(slug));
+    setCopiedSlug(slug);
+    setTimeout(() => setCopiedSlug(null), 2500);
+  };
+
+  const handleCopyUnifiedLink = async () => {
+    await copyTextToClipboard('https://bit.ly/mythospanel');
+    setCopiedUnifiedLink(true);
+    setTimeout(() => setCopiedUnifiedLink(false), 2500);
   };
 
   const handleToggleDownloads = async (nextAllowed: boolean) => {
@@ -1099,8 +1132,8 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       }
       setProfileSavedMsg(
         nextCapGb === 0
-          ? 'Lecture vidéo basculée directement sur Google Drive (0 Mo serveur).'
-          : `Plafond vidéo mensuel réglé sur ${nextCapGb} Go.`,
+          ? 'Lecture basculée directement sur Google Drive (0 Mo serveur).'
+          : `Plafond mensuel Render réglé sur ${nextCapGb} Go.`,
       );
       setTimeout(() => setProfileSavedMsg(null), 3500);
     } catch (err) {
@@ -1880,7 +1913,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   (!s.expiresAt || Date.now() <= Date.parse(s.expiresAt)),
               );
               const catalogSlug =
-                openShare?.slug || (publicOpenAccessInput ? `direct-${user.uid}` : null);
+                openShare?.slug || (publicOpenAccessInput ? 'mythospanel' : null);
               if (!catalogSlug) return null;
               return (
                 <button
@@ -3139,21 +3172,108 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
               </button>
             </div>
 
-            {publicOpenAccessInput && (
-              <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="text-xs text-emerald-950 leading-relaxed">
-                  <strong>Accès libre sans lien activé :</strong> ce compte est accessible directement depuis la page d’accueil sans créer ni coller de lien (la section 18+ reste verrouillée).
+            <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="flex items-start sm:items-center gap-4 min-w-0">
+                <div className="w-18 h-18 sm:w-20 sm:h-20 shrink-0 bg-white border border-emerald-300 rounded-xl p-1.5 overflow-hidden shadow-xs flex items-center justify-center">
+                  <img
+                    src="/assets/aistudio/IMG_5555_251ec589.jpeg"
+                    alt="QR Code MythosPanel"
+                    className="w-full h-full object-contain"
+                  />
                 </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2 mb-1">
+                    <span className="inline-block px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider bg-emerald-600 text-white rounded-md">
+                      Lien unique &amp; QR Code
+                    </span>
+                    {publicOpenAccessInput ? (
+                      <span className="inline-block px-2 py-0.5 text-[10px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-md">
+                        ✓ Actif sur ce compte
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={togglingPublicOpenAccess}
+                        onClick={() => void handleTogglePublicOpenAccess(true)}
+                        className="inline-block px-2 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 hover:bg-amber-200 rounded-md transition-colors"
+                      >
+                        + Activer pour ce compte
+                      </button>
+                    )}
+                  </div>
+                  <h4 className="text-sm font-bold text-emerald-950">
+                    MythosPanel (Catalogue unifié)
+                  </h4>
+                  <p className="text-xs text-emerald-900 mt-0.5 leading-relaxed">
+                    Lien direct mémorisable pour votre bio (TikTok, Instagram) et QR Code pour scanner sur mobile.
+                  </p>
+                  <div className="mt-2 flex items-center gap-2 max-w-sm">
+                    <input
+                      type="text"
+                      readOnly
+                      value="https://bit.ly/mythospanel"
+                      onClick={(e) => {
+                        e.currentTarget.select();
+                        void handleCopyUnifiedLink();
+                      }}
+                      className="bg-white border border-emerald-300 rounded-lg px-2.5 py-1.5 text-xs sm:text-sm font-mono font-bold text-emerald-950 focus:outline-none focus:ring-2 focus:ring-emerald-500 w-full select-all cursor-pointer shadow-2xs"
+                      title="Touchez pour sélectionner et copier"
+                    />
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => onOpenSharePreview(`direct-${user.uid}`)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  onClick={() => void handleCopyUnifiedLink()}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg transition-all whitespace-nowrap shadow-xs ${
+                    copiedUnifiedLink
+                      ? 'bg-emerald-800 text-white ring-2 ring-emerald-300'
+                      : 'text-white bg-emerald-600 hover:bg-emerald-700 active:scale-95'
+                  }`}
+                >
+                  {copiedUnifiedLink ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-200" />
+                      <span>✓ Lien copié !</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copier le lien</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenSharePreview('mythospanel')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-900 bg-white border border-emerald-300 hover:bg-emerald-100 rounded-lg transition-colors whitespace-nowrap"
+                  title="Ouvrir le catalogue unifié directement"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Ouvrir mon catalogue</span>
+                  <span>Tester le catalogue</span>
                 </button>
+                <a
+                  href="https://bit.ly/mythospanel"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-100/70 hover:bg-emerald-200/80 border border-emerald-200 rounded-lg transition-colors whitespace-nowrap"
+                  title="Ouvrir l’URL bit.ly dans un nouvel onglet"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Ouvrir (bit.ly)</span>
+                </a>
+                <a
+                  href="/assets/aistudio/IMG_5555_251ec589.jpeg"
+                  download="qrcode-mythospanel.jpeg"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-900 bg-white border border-emerald-300 hover:bg-emerald-100 rounded-lg transition-colors whitespace-nowrap"
+                  title="Télécharger l’image du QR code"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Télécharger QR</span>
+                </a>
               </div>
-            )}
+            </div>
 
             {shares.length === 0 ? (
               <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
@@ -3484,16 +3604,16 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   {publicOpenAccessInput && (
                     <button
                       type="button"
-                      onClick={() => onOpenSharePreview(`direct-${user.uid}`)}
+                      onClick={() => onOpenSharePreview('mythospanel')}
                       className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700"
                     >
                       <ExternalLink className="w-3 h-3" />
-                      <span>Ouvrir mon catalogue</span>
+                      <span>Ouvrir le catalogue</span>
                     </button>
                   )}
                 </div>
                 <p className="text-xs text-slate-500 mb-2">
-                  Permet d’accéder au catalogue de ce compte en un clic depuis la page d’accueil, sans lien ni mot de passe. Les fichiers marqués 18+ restent toujours verrouillés par votre second code.
+                  Affiche automatiquement les fichiers de ce compte sur le lien unique <strong className="text-slate-800 font-mono">https://bit.ly/mythospanel</strong> (sans mot de passe, 18+ protégé). Pour revenir gérer vos fichiers, cliquez sur « Mes fichiers » ou faites un triple-clic sur le logo MythosPanel.
                 </p>
                 <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
                   <button
@@ -3564,7 +3684,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
               <div className="pt-2 border-t border-slate-100">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                   <span className="block text-xs font-medium text-slate-700">
-                    Lecteur vidéo Google Drive & plafond mensuel Render
+                    Bande passante Render (Webtoons, Mangas & vidéos de secours)
                   </span>
                   {videoProxyStatus && (
                     <span
@@ -3579,16 +3699,16 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                       {videoProxyStatus.capGb === 0
                         ? 'Direct Google Drive (0 Mo)'
                         : videoProxyStatus.active
-                          ? 'Lecteur épuré actif'
-                          : 'Bascule auto (0 Mo serveur)'}
+                          ? 'Actif (Webtoons/Mangas + secours)'
+                          : 'Bascule auto Drive (0 Mo)'}
                     </span>
                   )}
                 </div>
                 <p className="text-xs text-slate-500 mb-2.5 leading-relaxed">
-                  Lit vos vidéos Google Drive dans le lecteur épuré du site tant que
-                  ce serveur reste sous le plafond mensuel choisi. Au-delà, le site
-                  bascule automatiquement sur le lecteur Google Drive jusqu’au 1er du
-                  mois suivant.
+                  Les vidéos compatibles Google Drive sont lues directement sur Google
+                  Drive (0 Mo serveur). Ce plafond mensuel est réservé aux Webtoons/Mangas
+                  (CBZ/PDF) et aux vidéos incompatibles avec Drive, avec bascule automatique
+                  sur Google Drive si le plafond est atteint.
                 </p>
 
                 {videoProxyStatus && (
@@ -3634,11 +3754,11 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 bg-slate-100 rounded-lg">
                   {[
                     { value: 0, label: '0 Go (Direct)' },
-                    { value: 30, label: '30 Go' },
-                    { value: 60, label: '60 Go (Conseillé)' },
-                    { value: 85, label: '85 Go' },
+                    { value: 60, label: '60 Go' },
+                    { value: 90, label: '90 Go (Conseillé)' },
+                    { value: 100, label: '100 Go (Max)' },
                   ].map((preset) => {
-                    const currentCap = videoProxyStatus?.capGb ?? 60;
+                    const currentCap = videoProxyStatus?.capGb ?? 90;
                     const selected = currentCap === preset.value;
                     return (
                       <button
