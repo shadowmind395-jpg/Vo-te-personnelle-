@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -18,7 +18,13 @@ import {
   isItemCompleted,
   ReadingProgressEntry,
 } from '../utils/readingProgress';
-import { parseSeriesInfo, parseSlot, SeriesCapableItem, SeriesGroup } from '../utils/series';
+import {
+  compareEpisodes,
+  parseSeriesInfo,
+  parseSlot,
+  SeriesCapableItem,
+  SeriesGroup,
+} from '../utils/series';
 import type { FileSourceType } from '../types';
 
 interface SeriesModalProps<T extends SeriesCapableItem & { size: number; sourceType?: FileSourceType }> {
@@ -62,11 +68,27 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
   onDeleteSeries,
   mythosDark = false,
 }: SeriesModalProps<T>) {
-  const versions: string[] = Array.from(
-    new Set(series.items.map((it) => parseSlot(it.originalName).version || 'Autre')),
+  const getItemVersion = useCallback((name: string): 'VF' | 'VOSTFR' => {
+    return parseSlot(name).version === 'VOSTFR' ? 'VOSTFR' : 'VF';
+  }, []);
+
+  const hasAnyVF = useMemo(
+    () => series.items.some((it) => getItemVersion(it.originalName) === 'VF'),
+    [series.items, getItemVersion],
   );
-  const [pickedVersion, setPickedVersion] = useState('');
-  const activeVersion = versions.includes(pickedVersion) ? pickedVersion : versions[0];
+  const hasAnyVOSTFR = useMemo(
+    () => series.items.some((it) => getItemVersion(it.originalName) === 'VOSTFR'),
+    [series.items, getItemVersion],
+  );
+
+  const availableVersions: Array<'TOUS' | 'VF' | 'VOSTFR'> = useMemo(() => {
+    if (hasAnyVF && hasAnyVOSTFR) {
+      return ['TOUS', 'VF', 'VOSTFR'];
+    }
+    return [];
+  }, [hasAnyVF, hasAnyVOSTFR]);
+
+  const [pickedVersion, setPickedVersion] = useState<'TOUS' | 'VF' | 'VOSTFR'>('TOUS');
   const [selectedSectionKey, setSelectedSectionKey] = useState<string | null>(null);
   const [editingMeta, setEditingMeta] = useState(false);
   const [coverDraft, setCoverDraft] = useState(initialCoverFileId || '');
@@ -80,7 +102,7 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
 
   useEffect(() => {
     setSelectedSectionKey(null);
-  }, [series.key, activeVersion]);
+  }, [series.key]);
 
   const seasonSections = useMemo(() => {
     const map = new Map<
@@ -97,7 +119,7 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
     for (const ep of series.items) {
       const slot = parseSlot(ep.originalName);
       const parsed = parseSeriesInfo(ep.originalName, ep.folder);
-      const versionLabel = slot.version || 'VOSTFR';
+      const versionLabel = getItemVersion(ep.originalName);
       let key: string;
       let label: string;
       let sortOrder: number;
@@ -159,16 +181,15 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
       if (sec.key === 'film' && sec.entries.length > 1) {
         sec.label = 'Films';
       }
+      sec.entries.sort((a, b) => compareEpisodes(a.ep, b.ep, series.key));
     }
     return list;
-  }, [series.items, series.category]);
+  }, [series.items, series.category, series.key, getItemVersion]);
 
-  const supportsSeasonGrid =
-    series.items.length > 1 && (seasonSections.length > 1 || series.category === 'video');
-  const activeSection =
-    supportsSeasonGrid && selectedSectionKey
-      ? seasonSections.find((s) => s.key === selectedSectionKey) || null
-      : null;
+  const supportsSeasonGrid = series.items.length > 1 && seasonSections.length > 1;
+  const activeSection = selectedSectionKey
+    ? seasonSections.find((s) => s.key === selectedSectionKey) || null
+    : (!supportsSeasonGrid ? seasonSections[0] || null : null);
 
   const hasDriveLinks = series.items.some((it) => it.sourceType === 'gdrive');
 
@@ -546,24 +567,6 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
           </div>
         )}
 
-        {versions.length > 1 && (
-          <div className="px-5 py-2 flex gap-2 shrink-0">
-            {versions.map((v) => (
-              <button
-                key={v}
-                type="button"
-                onClick={() => setPickedVersion(v)}
-                aria-pressed={v === activeVersion}
-                className={`px-4 py-2 text-xs font-semibold rounded-lg ${
-                  v === activeVersion ? 'bg-blue-600 text-white' : 'bg-slate-500/15'
-                }`}
-              >
-                {v}
-              </button>
-            ))}
-          </div>
-        )}
-
         {/* Season Card Selector or Episode List */}
         {supportsSeasonGrid && !activeSection ? (
           <div
@@ -601,7 +604,9 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
                     </span>
                     <div className="relative z-10 mt-1 flex items-center justify-center gap-1.5 text-[11px] font-medium text-slate-200/90 drop-shadow tabular-nums">
                       <span className="px-1.5 py-0.2 rounded bg-blue-600/80 text-white text-[10px] font-bold">
-                        {Array.from(sec.versions).join(' · ')}
+                        {Array.from(sec.versions)
+                          .sort((a, b) => (a === 'VF' ? -1 : b === 'VF' ? 1 : a.localeCompare(b)))
+                          .join(' · ')}
                       </span>
                       <span>·</span>
                       <span>
@@ -621,56 +626,117 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
             mythosDark ? 'divide-[#232938]' : 'divide-slate-100'
           }`}
         >
-          {supportsSeasonGrid && activeSection && (
-            <div
-              className={`sticky top-0 z-20 px-5 py-2.5 border-b flex items-center justify-between gap-3 backdrop-blur-xs ${
-                mythosDark
-                  ? 'bg-[#0B0D12]/95 border-[#232938] text-[#F3F4F6]'
-                  : 'bg-slate-50/95 border-slate-200 text-slate-800'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => setSelectedSectionKey(null)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-lg transition-colors ${
-                  mythosDark
-                    ? 'bg-[#1B202C] hover:bg-[#252C3D] text-[#F3F4F6]'
-                    : 'bg-white border border-slate-200 hover:bg-slate-100 text-slate-700'
-                }`}
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Toutes les saisons</span>
-              </button>
-              <span className="text-xs font-bold tabular-nums">
-                {activeSection.label} · {activeSection.entries.length}{' '}
-                {series.category === 'video' ? 'ép.' : 'ch.'}
-              </span>
+          {/* Header of Active Season / Series */}
+          <div
+            className={`sticky top-0 z-20 px-4 sm:px-5 py-2.5 border-b flex flex-wrap items-center justify-between gap-2.5 backdrop-blur-xs ${
+              mythosDark
+                ? 'bg-[#0B0D12]/95 border-[#232938] text-[#F3F4F6]'
+                : 'bg-slate-50/95 border-slate-200 text-slate-800'
+            }`}
+          >
+            <div className="flex items-center gap-2 flex-wrap">
+              {supportsSeasonGrid && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedSectionKey(null)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-lg transition-colors ${
+                    mythosDark
+                      ? 'bg-[#1B202C] hover:bg-[#252C3D] text-[#F3F4F6]'
+                      : 'bg-white border border-slate-200 hover:bg-slate-100 text-slate-700'
+                  }`}
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Saisons</span>
+                </button>
+              )}
+              {supportsSeasonGrid && (
+                <div className="flex items-center gap-1">
+                  {seasonSections.map((sec) => (
+                    <button
+                      key={sec.key}
+                      type="button"
+                      onClick={() => setSelectedSectionKey(sec.key)}
+                      className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-colors ${
+                        (activeSection?.key || seasonSections[0]?.key) === sec.key
+                          ? 'bg-blue-600 text-white shadow-xs'
+                          : mythosDark
+                            ? 'bg-[#1B202C] text-[#A0A8B8] hover:text-[#F3F4F6]'
+                            : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {sec.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {!supportsSeasonGrid && (
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold tabular-nums">
+                    {activeSection?.label || 'Épisodes'} · {activeSection?.entries.length || series.items.length}{' '}
+                    {series.category === 'video' ? 'ép.' : 'ch.'}
+                  </span>
+                  {series.category === 'video' && availableVersions.length <= 1 && (
+                    <span className="px-1.5 py-0.5 rounded bg-blue-600/20 text-blue-400 border border-blue-500/30 text-[10px] font-extrabold tracking-wide">
+                      {hasAnyVOSTFR && !hasAnyVF ? 'VOSTFR' : 'VF'}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
-          )}
+
+            {availableVersions.length > 1 && (
+              <div className="flex items-center gap-1 bg-[#1B202C] p-0.5 rounded-lg border border-[#232938]">
+                {availableVersions.map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    onClick={() => setPickedVersion(v)}
+                    className={`px-2.5 py-0.5 text-[11px] font-bold rounded-md transition-colors ${
+                      pickedVersion === v
+                        ? 'bg-blue-600 text-white shadow-xs'
+                        : 'text-[#A0A8B8] hover:text-[#F3F4F6]'
+                    }`}
+                  >
+                    {v === 'TOUS' ? 'Tous' : v}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           {(() => {
-            const parsedList = activeSection
-              ? activeSection.entries.map(({ ep, parsed }) => ({
-                  ep,
-                  parsed,
-                  section: null as string | null,
-                }))
-              : series.items
-                  .filter((ep) => (parseSlot(ep.originalName).version || 'Autre') === activeVersion)
-                  .map((ep) => ({
-                    ep,
-                    parsed: parseSeriesInfo(ep.originalName, ep.folder),
-                    section: parseSlot(ep.originalName).section,
-                  }));
+            const rawEntries = activeSection
+              ? activeSection.entries
+              : seasonSections[0]?.entries || [];
+
+            const filteredEntries = rawEntries.filter(({ ep }) => {
+              if (pickedVersion === 'TOUS') return true;
+              return getItemVersion(ep.originalName) === pickedVersion;
+            });
+
+            if (filteredEntries.length === 0) {
+              return (
+                <div className="py-12 text-center text-sm text-[#A0A8B8]">
+                  Aucun épisode disponible pour cette sélection ({pickedVersion}).
+                </div>
+              );
+            }
+
             const seasonSet = new Set(
-              parsedList.map(({ parsed }) => parsed.seasonNumber).filter((s): s is number => s !== null),
+              filteredEntries
+                .map(({ parsed }) => parsed.seasonNumber)
+                .filter((s): s is number => s !== null),
             );
-            const hasHeaders = !activeSection && (seasonSet.size > 1 || parsedList.some((x) => x.section));
+            const hasHeaders = !activeSection && seasonSet.size > 1;
             let lastHeader = '';
 
-            return parsedList.map(({ ep, parsed, section }, idx) => {
-              const header = hasHeaders ? section || `Saison ${parsed.seasonNumber ?? 1}` : '';
+            return filteredEntries.map(({ ep, parsed }, idx) => {
+              const header = hasHeaders ? `Saison ${parsed.seasonNumber ?? 1}` : '';
               const showHeader = header !== '' && header !== lastHeader;
               if (showHeader) lastHeader = header;
+
+              const vBadge = availableVersions.length > 1 ? getItemVersion(ep.originalName) : null;
+              const epNum = parsed.episodeNumber !== null ? parsed.episodeNumber : idx + 1;
 
               const prog = progressMap[ep.id];
               const completed = isItemCompleted(prog);
@@ -745,6 +811,17 @@ export function SeriesModal<T extends SeriesCapableItem & { size: number; source
                     >
                       {ep.originalName}
                     </span>
+                    {vBadge && (
+                      <span
+                        className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded tracking-wide ${
+                          vBadge === 'VF'
+                            ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30'
+                            : 'bg-emerald-600/20 text-emerald-400 border border-emerald-500/30'
+                        }`}
+                      >
+                        {vBadge}
+                      </span>
+                    )}
                     {isNew && (
                       <span
                         className={`text-[11px] font-semibold ${

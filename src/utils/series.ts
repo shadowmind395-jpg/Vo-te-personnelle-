@@ -488,7 +488,7 @@ export function parseSeriesInfo(originalName: string, folder: string): ParsedSer
 function trackRank(name: string): number {
   const { section, version } = parseSlot(name);
   const s = section ? ['OAV', 'Films', 'Spéciaux'].indexOf(section) + 1 : 0;
-  const v = version === 'VOSTFR' ? 1 : version === 'VF' ? 2 : 0;
+  const v = version === 'VOSTFR' ? 2 : 1;
   return s * 10 + v;
 }
 
@@ -641,18 +641,25 @@ export function compareEpisodes(
   const pa = extractSortNumber(a, baseSeriesKey);
   const pb = extractSortNumber(b, baseSeriesKey);
 
-  // Une version (VF, VOSTFR) ou une section (OAV, Films) reste d'un seul bloc
-  const track = trackRank(a.originalName) - trackRank(b.originalName);
-  if (track !== 0) return track;
-
+  // 1. Saison dans l'ordre croissant (Saison 1, Saison 2...)
   if (pa.season !== null || pb.season !== null) {
     const sa = pa.season ?? 1;
     const sb = pb.season ?? 1;
     if (sa !== sb) return sa - sb;
   }
+
+  // 2. Numéro d'épisode dans l'ordre croissant strict (Épisode 1, 2, 3... 12, 13...)
   if (pa.episode !== null && pb.episode !== null && pa.episode !== pb.episode) {
     return pa.episode - pb.episode;
   }
+  if (pa.episode !== null && pb.episode === null) return -1;
+  if (pa.episode === null && pb.episode !== null) return 1;
+
+  // 3. Départage par version / section uniquement si même épisode (ex: Ép. 1 VF vs Ép. 1 VOSTFR)
+  const track = trackRank(a.originalName) - trackRank(b.originalName);
+  if (track !== 0) return track;
+
+  // 4. Comparaison naturelle du nom de fichier
   return naturalCompare(a.originalName, b.originalName);
 }
 
@@ -716,13 +723,24 @@ export function findAdjacentEpisode<T extends SeriesCapableItem>(
     }
   }
 
-  // "Suivant" reste dans la même version et la même section
-  const currentTrack = trackRank(currentItem.originalName);
-  const sameSeries = foundGroup
-    ? foundGroup.items.filter((i) => trackRank(i.originalName) === currentTrack).sort((a, b) =>
-        compareEpisodes(a, b, foundGroup!.seriesKey),
-      )
+  const currentSlot = parseSlot(currentItem.originalName);
+  const sameVersionItems = foundGroup
+    ? foundGroup.items
+        .filter((i) => {
+          const s = parseSlot(i.originalName);
+          if (currentSlot.section !== s.section) return false;
+          const currentVersion = currentSlot.version || 'VF';
+          const itemVersion = s.version || 'VF';
+          if (currentVersion !== itemVersion) return false;
+          return true;
+        })
+        .sort((a, b) => compareEpisodes(a, b, foundGroup!.seriesKey))
     : [];
+
+  const sortedAllItems = foundGroup
+    ? [...foundGroup.items].sort((a, b) => compareEpisodes(a, b, foundGroup!.seriesKey))
+    : [];
+  const sameSeries = sameVersionItems.length > 1 ? sameVersionItems : sortedAllItems;
 
   const parsedCurrent = parseSeriesInfo(currentItem.originalName, currentItem.folder);
   const idx = sameSeries.findIndex((item) => item.id === currentItem.id);
